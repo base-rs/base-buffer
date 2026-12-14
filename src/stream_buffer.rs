@@ -561,18 +561,24 @@ impl StreamBuffer {
 
     // After the data empties: start again at the storage's front once nothing
     // else holds it, and return storage grown past twice the read size, and
-    // past the room reserved, to that size. The common case, a heap block
-    // the buffer alone holds, not lent and not grown past what it keeps, is
-    // decided here without an atomic operation; the rest is out of line.
+    // past the room reserved, to that size. The common cases are decided
+    // here without an atomic operation: a heap block the buffer alone holds,
+    // not lent and not grown past what it keeps, and a pool lease from which
+    // nothing was split, so that it still covers its whole slot, not lent.
+    // The rest is out of line.
     #[inline]
     fn emptied(&mut self) {
-        if self.split == 0
-            && let Storage::Block(block) = &self.storage
-        {
-            let capacity = block.capacity();
-            if self.end == capacity
-                && capacity <= self.read_size.max(self.reserved).saturating_mul(2)
-            {
+        if self.split == 0 {
+            let front = match &self.storage {
+                Storage::Block(block) => {
+                    let capacity = block.capacity();
+                    self.end == capacity
+                        && capacity <= self.read_size.max(self.reserved).saturating_mul(2)
+                }
+                Storage::Lease(_, slot) => self.end == *slot,
+                Storage::Lent(..) | Storage::None => false,
+            };
+            if front {
                 self.head = 0;
                 self.tail = 0;
                 self.offered = 0;
