@@ -26,7 +26,7 @@ mod shared_bytes_list;
 mod stream_buffer;
 
 pub use shared_bytes::SharedBytes;
-pub use shared_bytes_list::SharedBytesList;
+pub use shared_bytes_list::{SharedBytesList, SharedBytesListIter};
 pub use stream_buffer::{StreamBuffer, StreamBufferLoan};
 
 /// Compiles and runs the readme examples as doctests.

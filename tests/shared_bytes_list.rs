@@ -79,7 +79,7 @@ fn slices_and_sequences_describe_the_segments() {
     assert_eq!(list.fill_io_slices(&mut slices), 2);
     assert_eq!(&*slices[1], b"cde");
     assert_eq!(list.buffer_count(), 2);
-    assert_eq!(list.buffer(1), b"cde");
+    assert_eq!((list.buffer(0), list.buffer(1)), (&b"ab"[..], &b"cde"[..]));
     assert!(IoBufSequence::io_slices(&list).is_none());
 }
 

@@ -28,19 +28,26 @@ use std::{collections::VecDeque, io::IoSlice};
 /// assert_eq!(list.take_front(usize::MAX).unwrap(), b"world");
 /// assert!(list.is_empty());
 /// ```
+///
+/// The first segment is kept inline and only later ones in a queue, so a
+/// list holding one segment, as a body's single chunk does, never touches
+/// the queue.
 #[derive(Clone, Default)]
 pub struct SharedBytesList {
-    // The segments, in order; none is empty.
-    segments: VecDeque<SharedBytes>,
+    // The first segment, `None` only when the list is empty; then the rest,
+    // in order. None is empty.
+    first: Option<SharedBytes>,
+    rest: VecDeque<SharedBytes>,
     // The length of all of them.
     length: usize,
 }
 
 impl SharedBytesList {
-    /// An empty list, which allocates when the first segment is added.
+    /// An empty list, which allocates when a second segment is added.
     pub const fn new() -> Self {
         Self {
-            segments: VecDeque::new(),
+            first: None,
+            rest: VecDeque::new(),
             length: 0,
         }
     }
@@ -50,7 +57,11 @@ impl SharedBytesList {
     pub fn push(&mut self, bytes: SharedBytes) {
         if !bytes.is_empty() {
             self.length += bytes.len();
-            self.segments.push_back(bytes);
+            if self.first.is_none() {
+                self.first = Some(bytes);
+            } else {
+                self.rest.push_back(bytes);
+            }
         }
     }
 
@@ -69,26 +80,39 @@ impl SharedBytesList {
     /// The number of segments, none of them empty.
     #[inline]
     pub fn count(&self) -> usize {
-        self.segments.len()
+        usize::from(self.first.is_some()) + self.rest.len()
     }
 
     /// The first segment.
     #[inline]
     pub fn front(&self) -> Option<&SharedBytes> {
-        self.segments.front()
+        self.first.as_ref()
     }
 
     /// The segments, in order.
     #[inline]
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &SharedBytes> {
-        self.segments.iter()
+    pub fn iter(&self) -> SharedBytesListIter<'_> {
+        SharedBytesListIter {
+            first: self.first.as_ref(),
+            rest: self.rest.iter(),
+        }
+    }
+
+    // Drop the first segment, the next taking its place.
+    #[inline]
+    fn pop_front(&mut self) -> Option<SharedBytes> {
+        let front = self.first.take();
+        if !self.rest.is_empty() {
+            self.first = self.rest.pop_front();
+        }
+        front
     }
 
     /// Fill `slices` with the segments, in order, for a borrowed vectored
     /// write, returning how many it filled: all of them, or as many as fit.
     pub fn fill_io_slices<'a>(&'a self, slices: &mut [IoSlice<'a>]) -> usize {
         let mut filled = 0;
-        for (slice, segment) in slices.iter_mut().zip(&self.segments) {
+        for (slice, segment) in slices.iter_mut().zip(self.iter()) {
             *slice = IoSlice::new(segment);
             filled += 1;
         }
@@ -108,19 +132,20 @@ impl SharedBytesList {
             // All of it, as a write that took everything does, which is
             // usually a segment or two: popping each costs less than the
             // general truncation clearing would.
-            while self.segments.pop_front().is_some() {}
+            self.first = None;
+            while self.rest.pop_front().is_some() {}
             self.length = 0;
             return;
         }
         self.length -= n;
         while n > 0 {
-            let front = self.segments.front_mut().expect("a segment");
+            let front = self.first.as_mut().expect("a segment");
             if n < front.len() {
                 front.advance(n);
                 return;
             }
             n -= front.len();
-            self.segments.pop_front();
+            self.pop_front();
         }
     }
 
@@ -135,9 +160,9 @@ impl SharedBytesList {
         if limit == 0 {
             return None;
         }
-        let front = self.segments.front_mut()?;
+        let front = self.first.as_mut()?;
         let piece = if front.len() <= limit {
-            self.segments.pop_front().expect("a front segment")
+            self.pop_front().expect("a front segment")
         } else {
             front.split_to(limit)
         };
@@ -152,9 +177,10 @@ impl SharedBytesList {
     /// Drop every segment, keeping the list's memory for a few of them.
     #[inline]
     pub fn clear(&mut self) {
-        self.segments.clear();
-        if self.segments.capacity() > KEPT {
-            self.segments.shrink_to(KEPT);
+        self.first = None;
+        self.rest.clear();
+        if self.rest.capacity() > KEPT {
+            self.rest.shrink_to(KEPT);
         }
         self.length = 0;
     }
@@ -181,9 +207,9 @@ impl FromIterator<SharedBytes> for SharedBytesList {
 
 impl<'a> IntoIterator for &'a SharedBytesList {
     type Item = &'a SharedBytes;
-    type IntoIter = std::collections::vec_deque::Iter<'a, SharedBytes>;
+    type IntoIter = SharedBytesListIter<'a>;
     fn into_iter(self) -> Self::IntoIter {
-        self.segments.iter()
+        self.iter()
     }
 }
 
@@ -192,16 +218,44 @@ impl<'a> IntoIterator for &'a SharedBytesList {
 // through `&mut self`, which an operation owning it excludes.
 unsafe impl IoBufSequence for SharedBytesList {
     fn buffer_count(&self) -> usize {
-        self.segments.len()
+        self.count()
     }
 
     fn buffer(&self, index: usize) -> &[u8] {
-        &self.segments[index]
+        match index {
+            0 => self.first.as_ref().expect("a segment"),
+            _ => &self.rest[index - 1],
+        }
     }
 }
 
 impl std::fmt::Debug for SharedBytesList {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_list().entries(&self.segments).finish()
+        formatter.debug_list().entries(self.iter()).finish()
     }
 }
+
+/// The segments of a [`SharedBytesList`], in order, from
+/// [`iter`](SharedBytesList::iter).
+#[derive(Clone, Debug)]
+pub struct SharedBytesListIter<'a> {
+    first: Option<&'a SharedBytes>,
+    rest: std::collections::vec_deque::Iter<'a, SharedBytes>,
+}
+
+impl<'a> Iterator for SharedBytesListIter<'a> {
+    type Item = &'a SharedBytes;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.first.take().or_else(|| self.rest.next())
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let length = usize::from(self.first.is_some()) + self.rest.len();
+        (length, Some(length))
+    }
+}
+
+impl ExactSizeIterator for SharedBytesListIter<'_> {}
