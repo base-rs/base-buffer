@@ -1,0 +1,118 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+use base_buffer::{SharedBytes, SharedBytesList, StreamBuffer};
+use base_scheduler::{HeapBufferPool, IoBufSequence};
+use std::{
+    io::IoSlice,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
+
+fn list(pieces: &[&'static [u8]]) -> SharedBytesList {
+    pieces
+        .iter()
+        .map(|piece| SharedBytes::from_static(piece))
+        .collect()
+}
+
+#[test]
+fn a_list_keeps_its_segments_in_order_and_drops_empty_ones() {
+    let mut list = list(&[b"ab", b"", b"cde"]);
+    assert_eq!((list.len(), list.count()), (5, 2));
+    list.push(SharedBytes::default());
+    list.extend([SharedBytes::from(b"f".to_vec())]);
+    let bytes: Vec<u8> = list
+        .iter()
+        .flat_map(|segment| segment.iter().copied())
+        .collect();
+    assert_eq!(bytes, b"abcdef");
+    assert_eq!(list.front().unwrap(), b"ab");
+    assert_eq!((&list).into_iter().count(), 3);
+    assert_eq!(
+        format!("{list:?}"),
+        format!("{:?}", list.iter().collect::<Vec<_>>())
+    );
+    let copy = list.clone();
+    list.clear();
+    assert!(list.is_empty() && list.front().is_none());
+    assert_eq!(copy.len(), 6);
+    assert!(SharedBytesList::default().is_empty());
+}
+
+#[test]
+fn advancing_crosses_segments() {
+    let mut list = list(&[b"ab", b"cde", b"f"]);
+    list.advance(3);
+    assert_eq!(list.front().unwrap(), b"de");
+    list.advance(2);
+    assert_eq!((list.len(), list.count()), (1, 1));
+    list.advance(0);
+    list.advance(1);
+    assert!(list.is_empty());
+    assert!(catch_unwind(AssertUnwindSafe(|| list.advance(1))).is_err());
+}
+
+#[test]
+fn slices_and_sequences_describe_the_segments() {
+    let list = list(&[b"ab", b"cde"]);
+    let mut slices = [IoSlice::new(&[]); 1];
+    assert_eq!(list.fill_io_slices(&mut slices), 1);
+    assert_eq!(&*slices[0], b"ab");
+    let mut slices = [IoSlice::new(&[]); 4];
+    assert_eq!(list.fill_io_slices(&mut slices), 2);
+    assert_eq!(&*slices[1], b"cde");
+    assert_eq!(list.buffer_count(), 2);
+    assert_eq!(list.buffer(1), b"cde");
+    assert!(IoBufSequence::io_slices(&list).is_none());
+}
+
+#[test]
+fn taking_shares_or_copies_by_what_the_piece_keeps_alive() {
+    // Given data that is not stream buffer storage moves as it is.
+    let vector = b"vector".to_vec();
+    let address = vector.as_ptr();
+    let mut list = SharedBytesList::new();
+    list.push(SharedBytes::from(vector));
+    assert!(list.take_front(0).is_none());
+    let front = list.take_front(3).unwrap();
+    assert_eq!((front.as_ptr(), &front[..]), (address, &b"vec"[..]));
+    assert_eq!(list.take_front(10).unwrap(), b"tor");
+    assert!(list.take_front(1).is_none());
+    // A small part of a large block is copied; half of it or more is shared.
+    let mut buffer = StreamBuffer::with_read_size(4096);
+    buffer.extend(&[1; 4096]);
+    let whole = buffer.take_front(4096);
+    list.push(whole.clone());
+    let small = list.take_front(10).unwrap();
+    assert_ne!(small.as_ptr(), whole.as_ptr());
+    let rest = list.take_front(usize::MAX).unwrap();
+    assert_eq!(rest.as_ptr(), whole[10..].as_ptr());
+    // A small piece copied once moves on without another copy, whatever its
+    // length, including those below a block's 8-byte rounding.
+    for length in 1..=10 {
+        list.push(whole.range(..length));
+        let copied = list.take_front(usize::MAX).unwrap();
+        let mut next = SharedBytesList::new();
+        next.push(copied.clone());
+        assert_eq!(
+            next.take_front(usize::MAX).unwrap().as_ptr(),
+            copied.as_ptr()
+        );
+    }
+}
+
+#[test]
+fn small_parts_of_pool_slots_are_copied() {
+    let pool = HeapBufferPool::new(1, 4096).unwrap();
+    let frozen = pool.try_acquire().unwrap().freeze();
+    let mut list = SharedBytesList::new();
+    list.push(SharedBytes::from(frozen.clone()));
+    let small = list.take_front(10).unwrap();
+    assert_ne!(small.as_ptr(), frozen.as_ref().as_ptr());
+    let rest = list.take_front(usize::MAX).unwrap();
+    assert_eq!(rest.as_ptr(), frozen.as_ref()[10..].as_ptr());
+    drop((frozen, rest));
+    // The copy holds no slot.
+    assert!(pool.try_acquire().is_some());
+    assert_eq!(small, [0; 10]);
+}

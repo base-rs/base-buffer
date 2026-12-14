@@ -19,3 +19,12 @@
 //! crate's policy. See `design/buffers.md` for the decisions.
 
 #![warn(missing_docs)]
+
+mod block;
+mod shared_bytes;
+mod shared_bytes_list;
+mod stream_buffer;
+
+pub use shared_bytes::SharedBytes;
+pub use shared_bytes_list::SharedBytesList;
+pub use stream_buffer::{StreamBuffer, StreamBufferLoan};

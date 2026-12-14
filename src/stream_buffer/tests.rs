@@ -1,0 +1,499 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+use super::*;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+// A small read size, so tests reach every case quickly; twice the floor, so
+// that a piece of half the storage is shared.
+const R: usize = SHARE_FLOOR * 2;
+
+// Read `bytes` into the buffer, as a reader filling its spare room does.
+fn read(buffer: &mut StreamBuffer, bytes: &[u8]) {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let spare = buffer.spare_up_to(rest.len());
+        let n = spare.len();
+        spare.copy_from_slice(&rest[..n]);
+        buffer.filled(n);
+        rest = &rest[n..];
+    }
+}
+
+// Read `bytes` into a loan, as a completion-based read does.
+fn owned_read(mut loan: StreamBufferLoan, bytes: &[u8]) -> (usize, StreamBufferLoan) {
+    let n = bytes.len().min(loan.as_ref().len());
+    loan.as_mut()[..n].copy_from_slice(&bytes[..n]);
+    (n, loan)
+}
+
+// Whether `piece` is a range of the buffer's storage, rather than a copy.
+fn shares(buffer: &StreamBuffer, piece: &SharedBytes) -> bool {
+    let start = buffer.base.0.as_ptr() as usize;
+    let address = piece.as_ptr() as usize;
+    address >= start && address < start + buffer.capacity()
+}
+
+fn pool(slots: usize) -> HeapBufferPool {
+    HeapBufferPool::new(slots, R).unwrap()
+}
+
+#[test]
+fn reads_fill_the_spare_room_and_an_emptied_buffer_starts_again() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    assert_eq!(buffer.capacity(), 0);
+    assert!(buffer.data().is_empty());
+    read(&mut buffer, b"hello");
+    assert_eq!(buffer.data(), b"hello");
+    assert_eq!(buffer.len(), 5);
+    buffer.data_mut()[0] = b'j';
+    assert_eq!(buffer.data(), b"jello");
+    buffer.advance(2);
+    assert_eq!(buffer.data(), b"llo");
+    buffer.advance(3);
+    assert!(buffer.is_empty());
+    assert_eq!((buffer.head, buffer.tail), (0, 0));
+    assert!(catch_unwind(AssertUnwindSafe(|| buffer.advance(1))).is_err());
+}
+
+#[test]
+fn the_room_offered_follows_the_read_size_the_limit_and_the_reservation() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    assert_eq!(buffer.spare().len(), R);
+    assert_eq!(buffer.spare_up_to(3).len(), 3);
+    assert!(buffer.spare_up_to(0).is_empty());
+    buffer.reserve(R * 3);
+    assert_eq!(buffer.spare().len(), R * 3);
+    assert!(buffer.capacity() >= R * 3);
+    buffer.set_read_size(7);
+    assert_eq!(buffer.read_size(), 7);
+    buffer.clear();
+    assert_eq!(buffer.spare().len(), 7);
+    // Filling past the room offered panics.
+    let mut buffer = StreamBuffer::with_read_size(R);
+    buffer.spare_up_to(4);
+    assert!(catch_unwind(AssertUnwindSafe(|| buffer.filled(R + 1))).is_err());
+    assert!(catch_unwind(|| StreamBuffer::with_read_size(0)).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| buffer.set_read_size(0))).is_err());
+    assert_eq!(StreamBuffer::default().read_size(), StreamBuffer::READ_SIZE);
+}
+
+#[test]
+fn small_pieces_are_copied_and_large_ones_shared() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    read(&mut buffer, &vec![1; R]);
+    // Below the floor: a copy, and the storage is reused at once.
+    let small = buffer.take_front(SHARE_FLOOR - 1);
+    assert!(!shares(&buffer, &small));
+    assert_eq!(buffer.split, 0);
+    // At least the floor and half the storage: shared.
+    let large = buffer.take_front(SHARE_FLOOR);
+    assert!(shares(&buffer, &large));
+    assert_eq!(small, vec![1; SHARE_FLOOR - 1]);
+    // Above the floor but a small fraction of the storage: copied.
+    let mut buffer = StreamBuffer::with_read_size(R * 4);
+    read(&mut buffer, &vec![2; R * 4]);
+    let piece = buffer.take_front(SHARE_FLOOR);
+    assert!(!shares(&buffer, &piece));
+    assert!(buffer.take_front(0).is_empty());
+    let all = buffer.take_front(usize::MAX);
+    assert_eq!(all.len(), R * 4 - SHARE_FLOOR);
+    assert!(StreamBuffer::new().take_front(10).is_empty());
+}
+
+#[test]
+fn shared_data_is_never_overwritten_and_the_storage_is_reclaimed() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    read(&mut buffer, &vec![1; R]);
+    let base = buffer.base.0;
+    let taken = buffer.take_front(R);
+    assert!(buffer.is_empty());
+    // The storage is held by the piece, so the next read moves on.
+    read(&mut buffer, &vec![2; R]);
+    assert_ne!(buffer.base.0, base);
+    assert_eq!(taken, vec![1; R]);
+    // Shared within storage that has room: the buffer writes after it.
+    let mut buffer = StreamBuffer::with_read_size(R);
+    buffer.reserve(R * 2);
+    read(&mut buffer, &vec![3; R]);
+    let piece = buffer.take_front(R);
+    let base = buffer.base.0;
+    read(&mut buffer, &vec![4; R]);
+    assert_eq!(buffer.base.0, base);
+    assert_eq!(piece, vec![3; R]);
+    // Emptied while the piece is held, the head slides on; dropped, the next
+    // emptying starts again at the front.
+    buffer.advance(R);
+    assert_eq!(buffer.head, R * 2);
+    drop(piece);
+    read(&mut buffer, b"x");
+    buffer.advance(1);
+    assert_eq!((buffer.head, buffer.split), (0, 0));
+}
+
+#[test]
+fn a_unique_block_compacts_and_grows_in_place() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    read(&mut buffer, &vec![5; R]);
+    buffer.advance(R - 4);
+    // Room the block has once the four bytes move to its front.
+    let base = buffer.base.0;
+    assert_eq!(buffer.spare_up_to(R - 4).len(), R - 4);
+    assert_eq!(buffer.base.0, base);
+    assert_eq!(buffer.head, 0);
+    assert_eq!(buffer.data(), [5; 4]);
+    // Room beyond the block: it grows, keeping the data.
+    buffer.reserve(R * 8);
+    assert!(buffer.capacity() >= R * 8 + 4);
+    assert_eq!(buffer.data(), [5; 4]);
+}
+
+// Storage too large for a block fails before the block is touched, so the
+// buffer keeps its data and frees its storage once.
+#[test]
+fn growth_too_large_for_a_block_panics_and_leaves_the_buffer_whole() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    buffer.extend(b"x");
+    assert!(catch_unwind(AssertUnwindSafe(|| buffer.reserve(1 << 40))).is_err());
+    assert_eq!(buffer.data(), b"x");
+    buffer.set_read_size(usize::MAX / 2);
+    assert!(catch_unwind(AssertUnwindSafe(|| buffer.spare().len())).is_err());
+    assert_eq!(buffer.data(), b"x");
+    buffer.set_read_size(R);
+    read(&mut buffer, b"y");
+    assert_eq!(buffer.data(), b"xy");
+    assert!(catch_unwind(AssertUnwindSafe(|| buffer.size_for(usize::MAX, 1))).is_err());
+}
+
+#[test]
+fn an_emptied_buffer_returns_storage_grown_past_twice_its_read_size() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    buffer.reserve(R * 8);
+    read(&mut buffer, &vec![6; R * 8]);
+    buffer.clear();
+    assert!(buffer.capacity() < R * 2);
+    // Held by a shared piece, it is released instead.
+    buffer.reserve(R * 8);
+    read(&mut buffer, &vec![7; R * 8]);
+    let piece = buffer.take_front(R * 8);
+    buffer.clear();
+    assert_eq!(buffer.capacity(), 0);
+    assert_eq!(piece, vec![7; R * 8]);
+    // Reserved room is kept.
+    let mut buffer = StreamBuffer::with_read_size(R);
+    buffer.reserve(R * 8);
+    read(&mut buffer, &[8; 4]);
+    buffer.advance(4);
+    assert!(buffer.capacity() >= R * 8);
+}
+
+#[test]
+fn heap_loans_restore_in_place_or_by_copy() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    read(&mut buffer, b"ab");
+    let loan = buffer.lend();
+    assert_eq!(loan.as_ref().len(), R);
+    let (n, loan) = owned_read(loan, b"cd");
+    buffer.restore(loan, n);
+    assert_eq!(buffer.data(), b"abcd");
+    assert_eq!(buffer.end, buffer.capacity());
+    // Writing while lent moves the data; the loan is then copied in.
+    let loan = buffer.lend_up_to(8);
+    assert_eq!(loan.as_ref().len(), 8);
+    read(&mut buffer, b"ef");
+    let (n, loan) = owned_read(loan, b"gh");
+    buffer.restore(loan, n);
+    assert_eq!(buffer.data(), b"abcdefgh");
+    // Cleared while lent, the loan is still restored in place.
+    let loan = buffer.lend();
+    buffer.clear();
+    let (n, loan) = owned_read(loan, b"ij");
+    buffer.restore(loan, n);
+    assert_eq!(buffer.data(), b"ij");
+    // Restoring nothing ends the loan.
+    let loan = buffer.lend();
+    buffer.restore(loan, 0);
+    assert_eq!(buffer.end, buffer.capacity());
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            let loan = buffer.lend_up_to(1);
+            buffer.restore(loan, 2);
+        }))
+        .is_err()
+    );
+    // An empty loan holds nothing and restores nothing.
+    let mut buffer = StreamBuffer::with_read_size(R);
+    let loan = buffer.lend_up_to(0);
+    assert!(loan.as_ref().is_empty());
+    assert!(format!("{loan:?}").contains("length: 0"));
+    buffer.restore(loan, 0);
+    assert!(buffer.is_empty());
+}
+
+#[test]
+fn a_loan_outlives_its_buffer_and_moves_to_another() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    let loan = buffer.lend();
+    drop(buffer);
+    let (n, loan) = owned_read(loan, b"late");
+    let mut other = StreamBuffer::with_read_size(R);
+    read(&mut other, b"x");
+    other.restore(loan, n);
+    assert_eq!(other.data(), b"xlate");
+    // A dropped loan lets the storage be reclaimed.
+    let mut buffer = StreamBuffer::with_read_size(R);
+    read(&mut buffer, b"y");
+    let base = buffer.base.0;
+    drop(buffer.lend_up_to(4));
+    buffer.advance(1);
+    assert_eq!(buffer.base.0, base);
+    assert_eq!(buffer.end, buffer.capacity());
+}
+
+#[test]
+fn pooled_storage_shares_into_the_slot_and_reclaims_it() {
+    let pool = pool(2);
+    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    read(&mut buffer, &vec![1; R]);
+    assert!(matches!(buffer.storage, Storage::Lease(_)));
+    assert_eq!(buffer.capacity(), R);
+    let base = buffer.base.0;
+    // A small piece is copied; a large one is a view of the slot.
+    let small = buffer.take_front(4);
+    assert!(!shares(&buffer, &small));
+    let large = buffer.take_front(SHARE_FLOOR);
+    assert!(shares(&buffer, &large));
+    assert_eq!(buffer.split, SHARE_FLOOR + 4);
+    // Emptied with the view out, the lease keeps writing after it.
+    buffer.advance(buffer.len());
+    assert_eq!(buffer.head, R);
+    drop(large);
+    // With the view gone, the next emptying takes the whole slot back.
+    read(&mut buffer, &[2; 4]);
+    assert_eq!(buffer.base.0, base);
+    assert_eq!(buffer.data(), [2; 4]);
+    buffer.advance(4);
+    assert_eq!((buffer.head, buffer.split), (0, 0));
+    // Cleared, the slot returns to the pool.
+    buffer.clear();
+    assert_eq!(buffer.capacity(), 0);
+    let both = (pool.try_acquire(), pool.try_acquire());
+    assert!(both.0.is_some() && both.1.is_some());
+}
+
+#[test]
+fn pooled_buffers_fall_back_to_the_heap() {
+    let pool = pool(1);
+    let held = pool.try_acquire().unwrap();
+    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    read(&mut buffer, b"heap");
+    assert!(matches!(buffer.storage, Storage::Block(_)));
+    drop(held);
+    // Too large for a slot.
+    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    buffer.reserve(R + 1);
+    assert!(matches!(buffer.storage, Storage::Block(_)));
+    // A reclaimed slot too small for the room moves to the heap.
+    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool);
+    read(&mut buffer, b"slot");
+    buffer.advance(4);
+    buffer.reserve(R * 2);
+    assert!(matches!(buffer.storage, Storage::Block(_)));
+}
+
+#[test]
+fn pooled_loans_take_the_lease_and_give_it_back() {
+    let pool = pool(2);
+    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    read(&mut buffer, &vec![1; SHARE_FLOOR + 8]);
+    let loan = buffer.lend_up_to(16);
+    assert!(matches!(buffer.storage, Storage::Lent(_)));
+    // The data stays readable while lent, and large pieces are shared.
+    let piece = buffer.take_front(SHARE_FLOOR);
+    assert!(shares(&buffer, &piece));
+    let (n, loan) = owned_read(loan, b"0123");
+    buffer.restore(loan, n);
+    assert!(matches!(buffer.storage, Storage::Lease(_)));
+    assert_eq!(buffer.data(), b"\x01\x01\x01\x01\x01\x01\x01\x010123");
+    // A piece left before the lease's range is shared through the slot.
+    let shared = buffer.take_front(usize::MAX);
+    assert_eq!(shared.len(), 12);
+    drop((piece, shared));
+    // A dropped loan leaves the data behind in the view; writing moves it.
+    read(&mut buffer, b"ab");
+    drop(buffer.lend());
+    read(&mut buffer, b"cd");
+    assert_eq!(buffer.data(), b"abcd");
+    // Lending again while lent moves the data, and the first loan is copied.
+    let first = buffer.lend_up_to(4);
+    let second = buffer.lend_up_to(4);
+    let (n, first) = owned_read(first, b"ef");
+    buffer.restore(first, n);
+    let (n, second) = owned_read(second, b"gh");
+    buffer.restore(second, n);
+    assert_eq!(buffer.data(), b"abcdefgh");
+    // A loan outlives the buffer, holding its storage; then every slot
+    // returns.
+    let loan = buffer.lend_up_to(4);
+    drop(buffer);
+    assert_eq!(loan.as_ref().len(), 4);
+    drop(loan);
+    let both = (pool.try_acquire(), pool.try_acquire());
+    assert!(both.0.is_some() && both.1.is_some());
+}
+
+#[test]
+fn reads_from_any_reader() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    let mut source: &[u8] = b"streamed";
+    let n = futures_lite::future::block_on(buffer.read_from(4, async |room: &mut [u8]| {
+        std::io::Read::read(&mut source, room)
+    }))
+    .unwrap();
+    assert_eq!((n, buffer.data()), (4, &b"stre"[..]));
+    let n = buffer
+        .try_read_from(usize::MAX, |room| std::io::Read::read(&mut source, room))
+        .unwrap();
+    assert_eq!((n, buffer.data()), (4, &b"streamed"[..]));
+    let failed: Result<usize, &str> = buffer.try_read_from(1, |_| Err("closed"));
+    assert_eq!(failed, Err("closed"));
+    let failed: Result<usize, &str> =
+        futures_lite::future::block_on(buffer.read_from(1, async |_: &mut [u8]| Err("closed")));
+    assert_eq!(failed, Err("closed"));
+    assert!(format!("{buffer:?}").contains("capacity"));
+}
+
+// A small xorshift generator, seeded per run.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound.max(1) as u64) as usize
+    }
+}
+
+// Random operations against a model of the data, checking that the data,
+// every kept piece and every loan's room stay intact.
+fn model_check(seed: u64, steps: usize, pool: Option<HeapBufferPool>) {
+    let mut random = Random(seed);
+    let mut buffer = StreamBuffer::with_read_size(R);
+    if let Some(pool) = pool {
+        buffer = buffer.with_pool(pool);
+    }
+    let mut model: Vec<u8> = Vec::new();
+    let mut held: Vec<(SharedBytes, Vec<u8>)> = Vec::new();
+    let mut loans: Vec<StreamBufferLoan> = Vec::new();
+    let mut counter = 0u8;
+    let mut fresh = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                counter = counter.wrapping_add(1);
+                counter
+            })
+            .collect()
+    };
+    for _ in 0..steps {
+        match random.below(10) {
+            0 => {
+                let data = fresh(random.below(2 * R));
+                read(&mut buffer, &data);
+                model.extend(&data);
+            }
+            1 => {
+                let piece = buffer.take_front(random.below(2 * R));
+                let expected: Vec<u8> = model.drain(..piece.len()).collect();
+                assert_eq!(piece, expected);
+                held.push((piece, expected));
+            }
+            2 => {
+                let n = random.below(model.len() + 1);
+                buffer.advance(n);
+                model.drain(..n);
+            }
+            3 if !held.is_empty() => {
+                let index = random.below(held.len());
+                held.swap_remove(index);
+            }
+            4 => {
+                let mut loan = buffer.lend_up_to(random.below(2 * R));
+                let n = random.below(loan.as_ref().len() + 1);
+                let data = fresh(n);
+                loan.as_mut()[..n].copy_from_slice(&data);
+                if random.below(3) == 0 {
+                    loans.push(loan);
+                } else {
+                    buffer.restore(loan, n);
+                    model.extend(&data);
+                }
+            }
+            5 => {
+                if let Some(loan) = loans.pop() {
+                    if random.below(2) == 0 {
+                        drop(loan);
+                    } else {
+                        let n = loan.as_ref().len().min(3);
+                        let data = loan.as_ref()[..n].to_vec();
+                        buffer.restore(loan, n);
+                        model.extend(&data);
+                    }
+                }
+            }
+            6 => {
+                let data = buffer.data_mut();
+                assert_eq!(data, &model[..]);
+                if !data.is_empty() {
+                    data[0] = 0;
+                    model[0] = 0;
+                }
+            }
+            7 if random.below(5) == 0 => {
+                buffer.clear();
+                model.clear();
+            }
+            8 => buffer.reserve(random.below(3 * R)),
+            _ => {
+                let data = fresh(random.below(R / 2));
+                buffer.extend(&data);
+                model.extend(&data);
+            }
+        }
+        assert_eq!(buffer.data(), &model[..]);
+        for (piece, expected) in &held {
+            assert_eq!(piece, expected);
+        }
+        for loan in &mut loans {
+            loan.as_mut().fill(0xee);
+        }
+    }
+}
+
+// Miri runs one seed of fewer steps, chosen with MIRI_SEED, so that many
+// seeds run as separate processes. Miri isolates the program from the
+// environment, so the variable reaches it only with
+// `MIRIFLAGS=-Zmiri-env-forward=MIRI_SEED`; without it, every run is seed 1.
+#[cfg(miri)]
+fn runs() -> (usize, std::ops::RangeInclusive<u64>) {
+    let seed = std::env::var("MIRI_SEED").map_or(1, |seed| seed.parse().unwrap());
+    (120, seed..=seed)
+}
+
+#[cfg(not(miri))]
+fn runs() -> (usize, std::ops::RangeInclusive<u64>) {
+    (400, 1..=64)
+}
+
+#[test]
+fn random_operations_keep_data_pieces_and_loans_intact() {
+    let (steps, seeds) = runs();
+    for seed in seeds {
+        model_check(0x9e37_79b9_7f4a_7c15 ^ seed, steps, None);
+        model_check(0x2545_f491_4f6c_dd1d ^ seed, steps, Some(pool(2)));
+    }
+}
