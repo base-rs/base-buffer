@@ -62,7 +62,7 @@ impl StreamBuffer {
 
 - **A counted heap block.** One allocation holding the bytes and then an 8-byte header: a 32-bit atomic count of holders, with no weak count, and the size in 8-byte units, so at most 32 GiB. The bytes keep the allocation's alignment, as a vector's do, and a block of a common size, such as a copied kilobyte, stays in the allocator's size class for that size. Uniqueness is one acquiring load. A block is reallocated as the vector of units it was made as, with every unit an element so reallocating keeps them, sized before the allocation is taken so that a failure leaves it whole. Sharing past `i32::MAX` holders aborts, as `Arc` does.
 - **A pool slot.** With `with_pool`, the buffer takes a slot when one is free and large enough for the room, and the heap otherwise, without waiting. Sharing pooled data splits the lease with base-scheduler's `BufferLease::split_to`, up to the end of the piece, and the lease keeps writing after it in the same slot; once no view remains, `reclaim` gives the lease the whole slot again, which the buffer takes only with no data, since the bytes the views covered are then unspecified. The buffer takes one address from the lease, when it takes the slot, and derives every later access, its own and its loans', from it, so no later borrow of the lease invalidates an earlier pointer under either of Miri's aliasing models. The slot's size is recorded then too, so a buffer given another pool keeps its slot's bounds.
-- **Writing a slot.** The buffer writes a pool slot only within its lease's range, as base-scheduler's pool requires: views split from the lease, its own and the pieces it shared, are never written. Data a loan of the slot leaves before the lease's range, in a view, is read in place, and moved to other storage before `data_mut` changes it.
+- **Writing a slot.** The buffer writes a pool slot only within its lease's range, as base-scheduler's pool requires: views split from the lease, its own and the pieces it shared, are never written. Data a loan of the slot leaves before the lease's range is held by a view while the loan is out, and, once the loan is restored in place, by the slot's joint claim, which the lease shares with the views split from it; either way it is outside the lease's range, so it is read in place, and moved to other storage before `data_mut` changes it.
 
 ### Loans
 
@@ -156,6 +156,14 @@ Decided by the user on 2026-12-14: `read_from(limit, read)` takes the read as an
 ### Two sizing settings (proposed)
 
 Proposed on 2026-12-14: the read size and the room reserved are the only settings, and the reviewed buffer's retained room is dropped, since a larger read size keeps larger storage just as well. Recommended.
+
+## Open questions
+
+- **Changing data after a pooled completion read.** A completion read into a pool slot's loan, taken while the buffer held data, leaves that data below the lease's range once the loan is restored in place, so the next `data_mut` copies all of the data to other storage. A WebSocket decoder that reads frames with owned reads and unmasks them in place would pay that copy whenever a frame's start arrived in an earlier read. Measure it when the decoder reads through loans; restoring by copy when data precedes the loan, or lending only from an empty buffer, are the alternatives.
+
+## Release order
+
+The crate requires base-scheduler 0.6.8, for the lease split, and is built against a local checkout of it until that release is published. Until then the repository tracks no lockfile and CI, which builds with `--locked`, fails; once 0.6.8 is on crates.io, generate a lockfile that resolves against it, commit it, and only then release this crate.
 
 ## History
 

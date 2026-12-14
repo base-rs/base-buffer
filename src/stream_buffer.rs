@@ -194,7 +194,10 @@ impl StreamBuffer {
     /// a loan of the slot leaves behind, is first moved to other storage.
     #[inline]
     pub fn data_mut(&mut self) -> &mut [u8] {
-        if self.head < self.split || matches!(self.storage, Storage::Lent(..)) {
+        self.offered = self.tail;
+        if self.head < self.tail
+            && (self.head < self.split || matches!(self.storage, Storage::Lent(..)))
+        {
             self.relocate(self.len(), 0);
         }
         // SAFETY: `head..tail` is initialized, within the storage, and the
@@ -214,6 +217,7 @@ impl StreamBuffer {
     #[inline]
     pub fn advance(&mut self, n: usize) {
         assert!(n <= self.len(), "advancing past the data");
+        self.offered = self.tail;
         self.head += n;
         if self.head == self.tail {
             self.emptied();
@@ -350,6 +354,7 @@ impl StreamBuffer {
     /// most about twice its length, and copied into a heap block of its own
     /// otherwise. Empty when there is no data or `n` is 0.
     pub fn take_front(&mut self, n: usize) -> SharedBytes {
+        self.offered = self.tail;
         let n = n.min(self.len());
         if n == 0 {
             return SharedBytes::default();
@@ -399,6 +404,7 @@ impl StreamBuffer {
     /// restoring it adds what was read as the buffer's data, in place or by
     /// copy.
     pub fn clear(&mut self) {
+        self.offered = self.tail;
         self.head = self.tail;
         self.reserved = 0;
         if let Storage::Lease(..) | Storage::Lent(..) = self.storage {

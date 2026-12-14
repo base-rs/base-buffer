@@ -651,3 +651,43 @@ fn clearing_a_lent_buffer_releases_its_slot() {
     buffer.restore(loan, n);
     assert_eq!(buffer.data(), b"late");
 }
+
+#[test]
+fn every_change_withdraws_the_room_offered() {
+    // A shared piece keeps the storage from being reclaimed, so the room
+    // offered would still be there to mark.
+    for change in [
+        |buffer: &mut StreamBuffer| buffer.clear(),
+        |buffer: &mut StreamBuffer| buffer.advance(1),
+        |buffer: &mut StreamBuffer| drop(buffer.take_front(1)),
+        |buffer: &mut StreamBuffer| {
+            buffer.data_mut();
+        },
+    ] {
+        let mut buffer = StreamBuffer::with_read_size(2048);
+        buffer.extend(&[1; 1100]);
+        let piece = buffer.take_front(1080);
+        assert!(shares(&buffer, &piece));
+        buffer.spare_up_to(8);
+        change(&mut buffer);
+        let length = buffer.len();
+        assert!(catch_unwind(AssertUnwindSafe(|| buffer.filled(8))).is_err());
+        assert_eq!(buffer.len(), length);
+    }
+}
+
+#[test]
+fn changing_no_data_while_lent_keeps_the_loan_in_place() {
+    let pool = pool(1);
+    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool);
+    read(&mut buffer, b"x");
+    buffer.advance(1);
+    let loan = buffer.lend_up_to(4);
+    assert!(buffer.data_mut().is_empty());
+    assert!(matches!(buffer.storage, Storage::Lent(..)));
+    let (n, loan) = owned_read(loan, b"abcd");
+    let address = loan.as_ref().as_ptr();
+    buffer.restore(loan, n);
+    assert_eq!(buffer.data().as_ptr(), address);
+    assert_eq!(buffer.data(), b"abcd");
+}

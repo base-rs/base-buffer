@@ -113,11 +113,17 @@ impl Block {
         let bytes = units.capacity() - 1;
         // Every block is sized by `units_for`, which keeps its bytes' units
         // within `u32`, and a vector's capacity is what it was asked for, so
-        // this never fails; were the allocator's capacity ever larger, the
-        // header could not record it, and the allocation is leaked rather
-        // than freed with the wrong size.
+        // this never fails. Were a capacity ever too large for the header,
+        // unwinding would not be safe: in `resize`, the allocation has
+        // already moved while the block still points at the old one, which
+        // its drop would free again. So the process aborts, from within the
+        // macro's arguments, before the macro could panic.
+        #[allow(unreachable_code, clippy::diverging_sub_expression)]
         let Ok(after) = u32::try_from(bytes) else {
-            unreachable!("block capacity beyond its header");
+            unreachable!(
+                "block capacity beyond its header{:?}",
+                std::process::abort()
+            )
         };
         // SAFETY: a vector with capacity has a non-null, aligned buffer, whose
         // last unit is the header's.
