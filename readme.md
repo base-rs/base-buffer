@@ -16,7 +16,7 @@ use base_buffer::{SharedBytes, SharedBytesList, StreamBuffer};
 let mut buffer = StreamBuffer::new();
 let mut source: &[u8] = b"GET / HTTP/1.1\r\n\r\nbody";
 buffer
-    .try_read_from(usize::MAX, |room| std::io::Read::read(&mut source, room))
+    .try_read_from(usize::MAX, |spare| std::io::Read::read(&mut source, spare))
     .unwrap();
 let end = buffer.data().windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
 buffer.advance(end);

@@ -263,10 +263,12 @@ impl StreamBuffer {
     }
 
     /// Fill up to `limit` bytes of spare room with one read, `read`, given
-    /// the room, which returns how many bytes it read, 0 at the end of the
-    /// source. A reader of any kind fits: an endpoint's stream, as
-    /// `buffer.read_from(limit, async |room| stream.read_into(room,
-    /// &cancellation).await)`, a file or a test's bytes.
+    /// the spare room as [`spare_up_to(limit)`](Self::spare_up_to) returns
+    /// it, which returns how many bytes it read, 0 at the end of the source.
+    /// A reader of any kind fits: an endpoint's stream, as
+    /// `buffer.read_from(limit, async |spare| stream.read_into(spare,
+    /// &cancellation).await)`, a file or a test's bytes. The closure is an
+    /// async closure, since the read's future borrows `spare`.
     ///
     /// A read's result is the buffer's once it returns: a read that
     /// completes with data after its cancellation was requested keeps the
@@ -291,7 +293,8 @@ impl StreamBuffer {
     }
 
     /// Fill up to `limit` bytes of spare room with one read that does not
-    /// wait, as [`read_from`](Self::read_from) does.
+    /// wait, given the spare room, as [`read_from`](Self::read_from) does:
+    /// `buffer.try_read_from(limit, |spare| stream.try_read_into(spare))`.
     ///
     /// # Panics
     ///

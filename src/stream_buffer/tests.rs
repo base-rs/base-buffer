@@ -346,13 +346,13 @@ fn pooled_loans_take_the_lease_and_give_it_back() {
 fn reads_from_any_reader() {
     let mut buffer = StreamBuffer::with_read_size(R);
     let mut source: &[u8] = b"streamed";
-    let n = futures_lite::future::block_on(buffer.read_from(4, async |room: &mut [u8]| {
-        std::io::Read::read(&mut source, room)
+    let n = futures_lite::future::block_on(buffer.read_from(4, async |spare: &mut [u8]| {
+        std::io::Read::read(&mut source, spare)
     }))
     .unwrap();
     assert_eq!((n, buffer.data()), (4, &b"stre"[..]));
     let n = buffer
-        .try_read_from(usize::MAX, |room| std::io::Read::read(&mut source, room))
+        .try_read_from(usize::MAX, |spare| std::io::Read::read(&mut source, spare))
         .unwrap();
     assert_eq!((n, buffer.data()), (4, &b"streamed"[..]));
     let failed: Result<usize, &str> = buffer.try_read_from(1, |_| Err("closed"));
