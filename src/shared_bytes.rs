@@ -375,7 +375,11 @@ impl From<Arc<Vec<u8>>> for SharedBytes {
 
 impl From<FrozenBuffer> for SharedBytes {
     /// Keep the frozen view, without an allocation. Its own range is taken as
-    /// the storage it keeps alive.
+    /// the storage it keeps alive, since a frozen buffer does not tell the
+    /// size of the slot behind it: a view of a small part of a large slot
+    /// keeps the whole slot alive, and retention is bounded only relative to
+    /// the view, so [`SharedBytesList::take_front`](crate::SharedBytesList::take_front)
+    /// shares any piece of at least half of it.
     fn from(frozen: FrozenBuffer) -> Self {
         let (address, length) = (pointer(frozen.as_ref()), frozen.as_ref().len());
         Self {
@@ -392,7 +396,8 @@ impl From<FrozenBuffer> for SharedBytes {
 impl From<BufferSlice<FrozenBuffer>> for SharedBytes {
     /// Keep the view's frozen buffer and its range, without an allocation.
     /// The frozen buffer's whole range is taken as the storage it keeps
-    /// alive.
+    /// alive, though the slot behind it may be larger, as for a
+    /// [`FrozenBuffer`].
     fn from(slice: BufferSlice<FrozenBuffer>) -> Self {
         let (address, length) = (pointer(slice.as_ref()), slice.as_ref().len());
         let frozen = slice.into_inner();

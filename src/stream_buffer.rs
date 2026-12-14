@@ -62,9 +62,13 @@ pub struct StreamBuffer {
     // The end of the room the buffer may write: the storage's capacity, or
     // `tail` while a loan holds the room after it.
     end: usize,
+    // The end of the room last offered to a read, which `filled` may mark as
+    // data; `tail` when none is offered.
+    offered: usize,
     // Bytes before this may be held by others, shared pieces or a pool
     // lease's split views, and are never written again until the storage is
-    // reclaimed. For a pool lease, it is where the lease's range starts.
+    // reclaimed. For a pool lease, it is where the lease's range starts, and
+    // the buffer writes the slot only within that range.
     split: usize,
     // Bytes before this have been initialized.
     initialized: usize,
@@ -76,14 +80,15 @@ pub struct StreamBuffer {
     pool: Option<HeapBufferPool>,
 }
 
-// The storage a buffer holds.
+// The storage a buffer holds. A pool slot's size is recorded when the slot
+// is taken, since the buffer's pool may since have changed.
 enum Storage {
     None,
     Block(Block),
-    Lease(BufferLease),
+    Lease(BufferLease, usize),
     // A pool slot whose lease is lent: a view of the slot's front keeps the
-    // data alive, read-only to everyone but this buffer.
-    Lent(FrozenBuffer),
+    // data alive, and nobody writes it.
+    Lent(FrozenBuffer, usize),
 }
 
 impl Default for StreamBuffer {
@@ -116,6 +121,7 @@ impl StreamBuffer {
             head: 0,
             tail: 0,
             end: 0,
+            offered: 0,
             split: 0,
             initialized: 0,
             read_size,
@@ -127,6 +133,9 @@ impl StreamBuffer {
     /// Take storage from `pool`'s slots when one is free and large enough,
     /// and from the heap otherwise, without waiting. A slot returns to the
     /// pool when the buffer is cleared and nothing it shared or lent holds it.
+    /// Storage the buffer holds already, from the heap or another pool, is
+    /// kept until the buffer releases it; storage taken later comes from
+    /// `pool`.
     pub fn with_pool(mut self, pool: HeapBufferPool) -> Self {
         self.pool = Some(pool);
         self
@@ -167,9 +176,7 @@ impl StreamBuffer {
         match &self.storage {
             Storage::None => 0,
             Storage::Block(block) => block.capacity(),
-            Storage::Lease(_) | Storage::Lent(_) => {
-                self.pool.as_ref().map_or(0, HeapBufferPool::buffer_size)
-            }
+            Storage::Lease(_, size) | Storage::Lent(_, size) => *size,
         }
     }
 
@@ -183,11 +190,18 @@ impl StreamBuffer {
     }
 
     /// The data, mutable in place, as a decoder unmasking a message needs.
+    /// Data in a pool slot outside the range the buffer's lease holds, which
+    /// a loan of the slot leaves behind, is first moved to other storage.
     #[inline]
     pub fn data_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `head..tail` is initialized and within the storage; shared
-        // pieces lie before it and lent room after it, so nothing else reads
-        // or writes it while the borrow lasts.
+        if self.head < self.split || matches!(self.storage, Storage::Lent(..)) {
+            self.relocate(self.len(), 0);
+        }
+        // SAFETY: `head..tail` is initialized, within the storage, and the
+        // buffer's alone to write: in a heap block, at or after `split`,
+        // before which shared pieces lie, and in a pool slot, within the
+        // lease's range, which starts at `split`; lent room lies after it.
+        // Nothing else reads or writes it while the borrow lasts.
         unsafe { std::slice::from_raw_parts_mut(self.base.add(self.head).as_ptr(), self.len()) }
     }
 
@@ -224,21 +238,25 @@ impl StreamBuffer {
             self.make_room(size);
         }
         self.initialize(self.tail + size);
+        self.offered = self.tail + size;
         // SAFETY: `tail..tail + size` is initialized room within the storage,
         // after the data, which nothing shares or borrows.
         unsafe { std::slice::from_raw_parts_mut(self.base.add(self.tail).as_ptr(), size) }
     }
 
-    /// Mark the first `n` bytes of the spare room as data, after a read
-    /// filled them.
+    /// Mark the first `n` bytes of the spare room last offered as data, after
+    /// a read filled them. What is offered is the room
+    /// [`spare_up_to`](Self::spare_up_to) last returned, less what was
+    /// marked since; any other change to the buffer withdraws it.
     ///
     /// # Panics
     ///
-    /// When `n` is longer than the room offered.
+    /// When `n` is longer than the room offered, so a reader that reports
+    /// more than it read never turns bytes it did not write into data.
     #[inline]
     pub fn filled(&mut self, n: usize) {
         assert!(
-            n <= self.end.min(self.initialized) - self.tail,
+            n <= self.offered.saturating_sub(self.tail),
             "filled past the spare room"
         );
         self.tail += n;
@@ -249,6 +267,15 @@ impl StreamBuffer {
     /// source. A reader of any kind fits: an endpoint's stream, as
     /// `buffer.read_from(limit, async |room| stream.read_into(room,
     /// &cancellation).await)`, a file or a test's bytes.
+    ///
+    /// A read's result is the buffer's once it returns: a read that
+    /// completes with data after its cancellation was requested keeps the
+    /// data, as progress wins over cancellation, and a dropped future marks
+    /// nothing filled, leaving the data as it was, though the room may have
+    /// moved. The read must transfer bytes only within the poll that returns
+    /// them, as readiness-based readers do; a completion-based reader, whose
+    /// operation may outlive a dropped future, reads into a loan from
+    /// [`lend`](Self::lend) instead.
     ///
     /// # Panics
     ///
@@ -281,6 +308,7 @@ impl StreamBuffer {
 
     /// Copy `bytes` after the data.
     pub fn extend(&mut self, bytes: &[u8]) {
+        self.offered = self.tail;
         let length = bytes.len();
         if self.end - self.tail < length {
             self.make_room(length);
@@ -302,7 +330,11 @@ impl StreamBuffer {
     /// Reserve contiguous room for `room` bytes after the data, for a message
     /// whose length the owner knows: reads are offered at least this much
     /// until the buffer is cleared, and it is kept when the buffer shrinks.
+    /// A reservation replaces the previous one rather than adding to it, and
+    /// lasts until the next reservation or [`clear`](Self::clear); reserving
+    /// 0 ends it.
     pub fn reserve(&mut self, room: usize) {
+        self.offered = self.tail;
         self.reserved = room;
         if self.end - self.tail < room {
             self.make_room(room);
@@ -342,7 +374,7 @@ impl StreamBuffer {
                 self.split = self.head + n;
                 SharedBytes::from_block(block.share(), address, n)
             }
-            Storage::Lease(lease) => {
+            Storage::Lease(lease, _) => {
                 // The view covers the lease's range up to the piece's end;
                 // a piece before the lease's range, left there by a loan,
                 // needs only a holder of the slot.
@@ -351,7 +383,9 @@ impl StreamBuffer {
                 self.split = upto;
                 SharedBytes::from_slot(view, capacity, address, n)
             }
-            Storage::Lent(frozen) => SharedBytes::from_slot(frozen.clone(), capacity, address, n),
+            Storage::Lent(frozen, _) => {
+                SharedBytes::from_slot(frozen.clone(), capacity, address, n)
+            }
             Storage::None => unreachable!("data without storage"),
         }
     }
@@ -364,7 +398,7 @@ impl StreamBuffer {
     pub fn clear(&mut self) {
         self.head = self.tail;
         self.reserved = 0;
-        if let Storage::Lease(_) = self.storage {
+        if let Storage::Lease(..) | Storage::Lent(..) = self.storage {
             self.release();
         } else {
             self.emptied();
@@ -404,17 +438,18 @@ impl StreamBuffer {
                 self.storage = Storage::Block(block);
                 owner
             }
-            Storage::Lease(mut lease) => {
+            Storage::Lease(mut lease, slot) => {
                 // The data stays behind in a view of the slot's front, and
                 // the lease, holding the room after it, goes with the loan.
                 let view = lease.split_to(self.tail - self.split);
                 self.split = self.tail;
-                self.storage = Storage::Lent(view);
+                self.storage = Storage::Lent(view, slot);
                 LoanOwner::Lease(lease)
             }
-            Storage::Lent(_) | Storage::None => unreachable!("room made in writable storage"),
+            Storage::Lent(..) | Storage::None => unreachable!("room made in writable storage"),
         };
         self.end = self.tail;
+        self.offered = self.tail;
         StreamBufferLoan {
             owner: Some(owner),
             address: BytePointer(address),
@@ -442,18 +477,21 @@ impl StreamBuffer {
             && matches!(
                 (&loan.owner, &self.storage),
                 (Some(LoanOwner::Block(_)), Storage::Block(_))
-                    | (Some(LoanOwner::Lease(_)), Storage::Lent(_))
+                    | (Some(LoanOwner::Lease(_)), Storage::Lent(..))
             );
         if !in_place {
             self.extend(&loan.as_ref()[..n]);
             return;
         }
-        if let Some(LoanOwner::Lease(lease)) = loan.owner {
+        if let Some(LoanOwner::Lease(lease)) = loan.owner
+            && let Storage::Lent(_, slot) = self.storage
+        {
             // The lease takes over from the view that kept the data.
-            self.storage = Storage::Lease(lease);
+            self.storage = Storage::Lease(lease, slot);
         }
         self.end = self.capacity();
         self.tail += n;
+        self.offered = self.tail;
     }
 
     // The room a read is offered, at most `limit`.
@@ -489,8 +527,8 @@ impl StreamBuffer {
             }
             // A lease may take back its whole slot only with no data, since
             // the bytes its split views covered are unspecified once it does.
-            Storage::Lease(lease) => self.head == self.tail && lease.reclaim(),
-            Storage::Lent(_) | Storage::None => false,
+            Storage::Lease(lease, _) => self.head == self.tail && lease.reclaim(),
+            Storage::Lent(..) | Storage::None => false,
         };
         if reclaimed {
             self.split = 0;
@@ -499,6 +537,7 @@ impl StreamBuffer {
                 self.head = 0;
                 self.tail = 0;
             }
+            self.offered = self.tail;
         }
         reclaimed
     }
@@ -533,17 +572,20 @@ impl StreamBuffer {
         self.head = 0;
         self.tail = 0;
         self.end = 0;
+        self.offered = 0;
         self.split = 0;
         self.initialized = 0;
     }
 
     // Make room for `room` bytes after the data: in place when nothing else
     // holds the storage, moving the data to its front and growing a heap
-    // block as needed, and in new storage otherwise, to which the data moves.
+    // block as needed, or within a pool lease's range, moving the data to its
+    // start, and in new storage otherwise, to which the data moves.
     #[cold]
     fn make_room(&mut self, room: usize) {
         let length = self.len();
         let size = self.size_for(length, room);
+        self.offered = self.tail;
         if self.reclaim() {
             if self.end - self.tail >= room {
                 return;
@@ -565,6 +607,7 @@ impl StreamBuffer {
                 }
                 self.head = 0;
                 self.tail = length;
+                self.offered = length;
             }
             if block.capacity() - length < room {
                 block.resize(size);
@@ -573,15 +616,40 @@ impl StreamBuffer {
             }
             return;
         }
+        if let Storage::Lease(_, slot) = self.storage
+            && self.head > self.split
+            && slot - self.split - length >= room
+        {
+            // SAFETY: both ranges are within the lease's range, which only
+            // the buffer writes; `copy` allows them to overlap.
+            unsafe {
+                std::ptr::copy(
+                    self.base.add(self.head).as_ptr(),
+                    self.base.add(self.split).as_ptr(),
+                    length,
+                );
+            }
+            self.head = self.split;
+            self.tail = self.split + length;
+            self.offered = self.tail;
+            return;
+        }
         self.relocate(length, room);
     }
 
-    // The size of new storage for `length` bytes of data and `room` after it.
+    // The size of storage for `length` bytes of data and `room` after it:
+    // at least the read size or the room reserved, and, when the storage must
+    // grow, at least twice its capacity, so that data accumulated without a
+    // reservation moves a logarithmic number of times.
     fn size_for(&self, length: usize, room: usize) -> usize {
-        length
-            .checked_add(room)
-            .expect("buffer size overflow")
-            .max(self.read_size.max(self.reserved))
+        let needed = length.checked_add(room).expect("buffer size overflow");
+        let size = needed.max(self.read_size.max(self.reserved));
+        let capacity = self.capacity();
+        if needed > capacity {
+            size.max(capacity.saturating_mul(2))
+        } else {
+            size
+        }
     }
 
     // Move the data to new storage with room for `room` bytes after it: a
@@ -596,11 +664,11 @@ impl StreamBuffer {
             .and_then(HeapBufferPool::try_acquire);
         let (storage, base, initialized) = match lease {
             Some(mut lease) => {
-                let size = lease.as_ref().len();
+                let slot = lease.as_ref().len();
                 // Every later access to the slot derives from this address,
                 // and the lease is not borrowed again.
                 let base = BytePointer(std::ptr::NonNull::from(lease.as_mut()).cast());
-                (Storage::Lease(lease), base, size)
+                (Storage::Lease(lease, slot), base, slot)
             }
             None => {
                 let block = Block::allocate(size);
@@ -625,6 +693,7 @@ impl StreamBuffer {
         self.split = 0;
         self.initialized = initialized.max(length);
         self.end = self.capacity();
+        self.offered = length;
     }
 }
 

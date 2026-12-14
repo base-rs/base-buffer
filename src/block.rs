@@ -112,10 +112,13 @@ impl Block {
         let mut units = std::mem::ManuallyDrop::new(units);
         let bytes = units.capacity() - 1;
         // Every block is sized by `units_for`, which keeps its bytes' units
-        // within `u32`; this cannot panic, so a resize never fails after its
-        // allocation has moved.
-        debug_assert!(u32::try_from(bytes).is_ok());
-        let after = bytes as u32;
+        // within `u32`, and a vector's capacity is what it was asked for, so
+        // this never fails; were the allocator's capacity ever larger, the
+        // header could not record it, and the allocation is leaked rather
+        // than freed with the wrong size.
+        let Ok(after) = u32::try_from(bytes) else {
+            unreachable!("block capacity beyond its header");
+        };
         // SAFETY: a vector with capacity has a non-null, aligned buffer, whose
         // last unit is the header's.
         let header =
