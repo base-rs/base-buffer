@@ -163,7 +163,7 @@ Proposed on 2026-12-14: the read size and the room reserved are the only setting
 
 ## Release order
 
-The crate requires base-scheduler 0.6.8, for the lease split, and is built against a local checkout of it until that release is published. Until then the repository tracks no lockfile and CI, which builds with `--locked`, fails; once 0.6.8 is on crates.io, generate a lockfile that resolves against it, commit it, and only then release this crate.
+The crate requires base-scheduler 0.6.8, for the lease split, published on crates.io, and its lockfile resolves against it. base-http depends on this crate, so this crate is released before base-http's body buffers.
 
 ## History
 
