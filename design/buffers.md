@@ -1,0 +1,171 @@
+# Buffers
+
+A protocol keeps a buffer for each stream it reads: bytes arrive in it, a parser takes them from its front, and data that must outlive the next read, such as a forwarded body's piece, a queued write or a kept message, leaves it. It also gathers data from several places into one write. This crate provides those buffers above base-scheduler, whose read primitives and pool stay simple, so that base-http's bodies, its WebSocket codec, a future HTTP/2 framer and other protocols share one implementation and one set of rules for when data is shared and when it is copied.
+
+In plain terms: a `StreamBuffer` is one contiguous region with a cursor, like Ruby's `IO::Buffer` with a slice as the cursor, or a socket buffer's linear area. Reads fill the room after the data, parsers read and change the data in place, and the front leaves as `SharedBytes`, shared when large and copied when small. A `SharedBytesList` is an owned, growable I/O vector of `SharedBytes`, which a vectored write sends in one transfer.
+
+## Summary
+
+- **Scheduler primitives stay unopinionated.** base-scheduler keeps `read_into(&mut [u8])`, owned reads into an `IoBufMut`, and its pool's leases and frozen views; it adds no buffer type or trait method. Buffer policy, when to share and when to copy, how to size and when to shrink, lives here.
+- **One contiguous region.** A `StreamBuffer`'s data is always one slice, so a parser never handles data split across segments, and its room is always after its data. Data from several places is gathered by a `SharedBytesList`, not by the stream buffer.
+- **No copies of their own for large data, and bounded retention.** Reading into the buffer, parsing it and sending from it copy nothing. A piece taken out is shared when it is at least 512 bytes and half of its storage, and copied into a block of its own otherwise, so a piece kept alive keeps at most about twice its length of storage.
+- **No atomic operation on the hot path.** Filling the room, reading the data and advancing perform no atomic operation once the storage exists, except one acquiring load when data empties while some of the storage is shared or lent. Sharing performs one atomic increment per piece.
+- **Disjoint access.** No byte is written while anything else can read it: shared pieces lie before the data, lent room after it, and the buffer reaches the rest of its storage again only once nothing else holds it.
+- **Owned-read safety.** A loan's room stays untouched by the buffer until the loan is restored or dropped, including after a read's future is abandoned and a backend keeps the loan until the kernel retires the operation.
+- **Initialized memory.** Reads take `&mut [u8]`, so every byte offered to a read is initialized: a heap block is zeroed once, the first time each byte is offered, and a pool slot is initialized by its pool.
+- **Unsafe code confined and checked.** The unsafe code is in `block.rs`, `shared_bytes.rs` and `stream_buffer.rs`, each operation's safety argued beside it, and the tests run under Miri with Stacked Borrows and Tree Borrows, the model check with many seeds.
+
+## Design
+
+### `StreamBuffer`
+
+```rust
+impl StreamBuffer {
+    pub const READ_SIZE: usize = 16 * 1024;
+    pub const fn new() -> Self;
+    pub const fn with_read_size(read_size: usize) -> Self;
+    pub fn with_pool(self, pool: HeapBufferPool) -> Self;
+    pub fn read_size(&self) -> usize;
+    pub fn set_read_size(&mut self, read_size: usize);
+
+    pub fn spare(&mut self) -> &mut [u8];
+    pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8];
+    pub fn filled(&mut self, n: usize);
+    pub async fn read_from<E>(&mut self, limit: usize, read: impl AsyncFnOnce(&mut [u8]) -> Result<usize, E>) -> Result<usize, E>;
+    pub fn try_read_from<E>(&mut self, limit: usize, read: impl FnOnce(&mut [u8]) -> Result<usize, E>) -> Result<usize, E>;
+    pub fn extend(&mut self, bytes: &[u8]);
+    pub fn reserve(&mut self, room: usize);
+
+    pub fn data(&self) -> &[u8];
+    pub fn data_mut(&mut self) -> &mut [u8];
+    pub fn advance(&mut self, n: usize);
+    pub fn take_front(&mut self, n: usize) -> SharedBytes;
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+    pub fn capacity(&self) -> usize;
+    pub fn clear(&mut self);
+
+    pub fn lend(&mut self) -> StreamBufferLoan;
+    pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan;
+    pub fn restore(&mut self, loan: StreamBufferLoan, n: usize);
+}
+```
+
+- **Fields.** Ten: the storage, its first byte's address, the cursor's `head`, `tail` and `end`, `split`, before which bytes may be held by others, the initialized length, the read size, the room reserved, and the pool. The data is `head..tail` and the room `tail..end`, where `end` is the storage's capacity, or `tail` while a loan holds the room.
+- **Sizing.** Two settings remain, each with a caller that needs it. The read size is the room a read is offered and the size the buffer returns to: a WebSocket session reads smaller frames than a bulk transfer. The room reserved, `reserve(n)`, is contiguous room after the data for a message whose length the owner knows, offered to reads and kept when the buffer shrinks, so a decoder that has read a frame's header gets the frame's whole payload in one region. The reviewed buffer's retained room, a third setting for storage kept when shrinking, is gone: an owner that wants larger storage kept sets a larger read size. Its threshold for given data and its read limit are gone with given data and with the limit as a parameter.
+- **Reading.** `spare_up_to(limit)` offers the read size or the room reserved, whichever is larger, at most `limit`, after making room; `filled(n)` marks what a read filled, checked against the initialized room. `read_from(limit, read)` does both around one read, given as an async closure, so any reader fits: `buffer.read_from(limit, async |room| stream.read_into(room, &cancellation).await)`. `try_read_from` does the same with a read that does not wait.
+- **Taking.** `take_front(n)` returns up to `n` bytes from the front as `SharedBytes`. It shares a piece of at least a floor of 512 bytes and at least half of the storage's capacity, and copies any other piece into a heap block of its own length. Once data is shared, the buffer writes only after it.
+- **Room.** When the room after the data is short, the buffer reuses its storage if nothing else holds it, moving the data to the front and growing a heap block as needed, and otherwise moves the data to new storage. Growth that cannot be represented or allocated panics with the buffer whole.
+- **Emptying.** When the data empties, the buffer starts again at its storage's front once nothing else holds it, and returns a heap block grown past twice its read size, and past the room reserved, to that size; a shared block too large to keep is released, and its holders free it. `clear` drops the data and the room reserved, and returns a pool slot to its pool.
+
+### Storage
+
+- **A counted heap block.** One allocation holding the bytes and then an 8-byte header: a 32-bit atomic count of holders, with no weak count, and the size in 8-byte units, so at most 32 GiB. The bytes keep the allocation's alignment, as a vector's do, and a block of a common size, such as a copied kilobyte, stays in the allocator's size class for that size. Uniqueness is one acquiring load. A block is reallocated as the vector of units it was made as, with every unit an element so reallocating keeps them, sized before the allocation is taken so that a failure leaves it whole. Sharing past `i32::MAX` holders aborts, as `Arc` does.
+- **A pool slot.** With `with_pool`, the buffer takes a slot when one is free and large enough for the room, and the heap otherwise, without waiting. Sharing pooled data splits the lease with base-scheduler's `BufferLease::split_to`, up to the end of the piece, and the lease keeps writing after it in the same slot; once no view remains, `reclaim` gives the lease the whole slot again, which the buffer takes only with no data, since the bytes the views covered are then unspecified. The buffer takes one address from the lease, when it takes the slot, and derives every later access, its own and its loans', from it, so no later borrow of the lease invalidates an earlier pointer under either of Miri's aliasing models.
+
+### Loans
+
+`lend` and `lend_up_to(limit)` lend the room after the data as an owned `StreamBufferLoan`, an `IoBufMut` for completion-based reads, and the buffer stops writing at its tail until the loan returns. A loan from a heap block holds a counted handle; a loan from a pool slot takes the lease, whose range starts at the room, and the buffer keeps its data in a view split from the lease's front. `restore(loan, n)` adds the first `n` bytes after the data, in place when the buffer has not moved on since lending, and by copy otherwise, as for a loan from another buffer; restoring after `clear` adds them as data too. A loan outlives its buffer, and writing while lent moves the buffer's data to other storage.
+
+### `SharedBytes`
+
+Bytes shared without copying: an owner, and the address and length beside it, so reading never asks the owner. Owners are a heap block, a pool slot held by a `FrozenBuffer` with the capacity of the storage it keeps alive, a vector or `Arc<[u8]>`, any owner behind an `Arc`, or a static slice. `SharedBytes` converts from a `FrozenBuffer` or a `BufferSlice<FrozenBuffer>` without an allocation. It clones, slices with `range`, `split_to`, `advance` and `truncate`, is mutable with `as_mut_slice` while it is the only holder of a vector or heap block, takes a whole unshared vector back with `into_vec`, and is an `IoBuf`.
+
+### `SharedBytesList`
+
+An ordered, growable list of `SharedBytes`, as an owned I/O vector: `push`, `len`, `count`, `iter`, `advance(n)` across segments after a write, and `take_front(limit)`, which shares the front segment, split when longer, unless it is a small part of a heap block or pool slot, more than twice its length, when it is copied. No floor applies there, and a piece that is all of its block but the block's rounding to 8 bytes counts as all of it, so a small piece copied once moves through further lists without another copy. It is an `IoBufSequence`, for owned vectored writes, and `fill_io_slices` fills `IoSlice`s for borrowed ones.
+
+## Rationale
+
+### A separate crate
+
+Buffer policy has opinions, a share-or-copy rule, sizes and shrinking, that a scheduler's primitives should not impose on every backend and user. Placing the buffers in a crate above base-scheduler keeps the scheduler's interface to reads, owned buffers and pools, lets the buffers change on their own schedule, and still lets them use the scheduler's `IoBuf` traits and pool directly.
+
+### A contiguous buffer and a list, not one type
+
+The reviewed buffer fused both: own storage and queues of given segments before and after it, with rules to share the own data into a segment to keep order. That made every operation consider the queues, a branch on the hot path and an atomic operation when own data followed a given segment, and a parser still needed contiguous data. Separating them leaves the stream buffer a cursor over one region, which parsers want, and gives writers that gather data from several places a list, which is all a vectored write needs. A protocol that needs both, such as base-http's bodies, holds one of each.
+
+### Copying small pieces
+
+A shared piece keeps its whole storage alive. A producer that reads a transport asks for the read size each time, so after sharing even a small piece it moves to new storage, and each small kept piece holds a whole block: sixteen 64-byte pieces in base-http's channel held 263,600 bytes for a 1,024-byte limit when every piece was shared, and 1,936 bytes when small pieces were copied. The floor keeps small pieces of small storage copied, where a copy costs little; the fraction bounds what a shared piece keeps alive to about twice its length.
+
+### Loans on a contiguous buffer
+
+On a contiguous buffer a loan is the reserved room after the data, so restoring in place adds the bytes the kernel wrote with no copy, and a completion-based reader keeps the same buffer as a readiness-based one.
+
+### The lease split
+
+Without splitting a lease, sharing pooled data meant freezing the whole lease, handing out views, and acquiring a new lease and copying any data not yet consumed, giving up the rest of the slot. With `split_to`, the buffer shares a piece and keeps reading into the same slot, as it does with a heap block.
+
+## Measurements
+
+The rule for taking pieces and the block's layout were set by measurement on the reviewed buffer, in base-scheduler's `buffers` branch, with base-http's bodies benchmark on hana, an Intel Xeon E3-1240 v6, five runs of each build alternating:
+
+- **The rule.** Every rule that shares large pieces cost 8–18% less than base-http's previous frame for channel writes of 4 KiB to 16 KiB in those builds; sharing at least a quarter of the storage gained about 4% more at 4 KiB but kept 3.7 times the data alive, and sharing only whole storage lost 12% at 8 KiB with pooled storage. The floor, from none to 4 KiB, made no difference with 16 KiB storage.
+- **The header.** A 16-byte header pushed a copied kilobyte to 1,040 bytes, past glibc's 1,032-byte per-thread cache, and cost 10%; with 8 bytes after the bytes, the cost matched the previous frame, and forwarding a `Content-Length` body measured −2.4% against +3.6% with a 16-byte header before the bytes.
+
+This crate's own measurements, against base-http's `main` and the reviewed branches, are recorded when base-http is ported to it.
+
+## Decisions
+
+### Scheduler primitives stay unopinionated
+
+Decided by the user on 2026-12-14: base-scheduler keeps its read primitives, `read_into(&mut [u8])` returning 0 at the end with the slice's length as the limit, `read_owned` into an `IoBufMut`, and its pool's leases and frozen views, with no new trait method; buffer policy moves out of it. The reviewed buffer, base-scheduler pull request #167, stays open as the reference implementation and does not merge.
+
+### A separate crate, `base-buffer`
+
+Decided by the user on 2026-12-14: the buffers are a new crate above base-scheduler, which it depends on, rather than part of base-scheduler's root crate, as decided on 2026-12-13 for the reviewed buffer.
+
+### A contiguous stream buffer and a list of shared bytes
+
+Decided by the user on 2026-12-14: `StreamBuffer` is one contiguous region with a cursor, with no given segments, queues or settling, and `SharedBytesList` gathers shared bytes for vectored writes; the reviewed buffer's one fused type, with segments in order before and after its own data, is replaced.
+
+### `SharedBytes` here
+
+Decided by the user on 2026-12-14: `SharedBytes` lives in this crate, with the same owners and operations as reviewed, converting from the scheduler's frozen views without an allocation.
+
+### Loans now
+
+Decided by the user on 2026-12-14: `lend`, `lend_up_to` and `restore` ship now; on a contiguous buffer a loan is the reserved room after the data.
+
+### Names
+
+Decided by the user on 2026-12-13 and kept: `StreamBuffer`, `SharedBytes` and `StreamBufferLoan`, with `SharedBytesList` for the list.
+
+### The lease split, in base-scheduler
+
+Decided by the user on 2026-12-14, replacing the same day's decision to defer it pending measurement: base-scheduler adds `BufferLease::split_to`, `is_unique` and `reclaim` as inherent methods, a patch release, 0.6.8, and pooled storage here uses them rather than freezing a lease and acquiring another.
+
+### The pooled interface
+
+Decided by the user on 2026-12-13 and kept: a buffer takes a pool as `with_pool(HeapBufferPool)`, falling back to the heap without waiting. Buffers the kernel chooses, as io_uring's multishot receive with a provided buffer ring does, arrive as `SharedBytes` through a list without a copy; a separate abstraction for sources of blocks is added when a second storage kind exists, such as io_uring registered memory, and `with_pool` then accepts any source.
+
+### Copying small pieces
+
+Decided by the user on 2026-12-13 and kept: own data is shared when the piece is at least 512 bytes and half of its storage and copied otherwise, by private constants set by measurement; pieces of storage in a list are shared when at least half of it, with no floor, a piece that is all of its block but the rounding counting as all of it.
+
+### Initialized memory
+
+Decided by the user on 2026-12-14: storage offered to reads is initialized, since reads take `&mut [u8]`; a heap block is zeroed once per allocation, as each byte is first offered, and pool slots are initialized by the pool.
+
+### Reading through a closure (proposed)
+
+Proposed on 2026-12-14: `read_from(limit, read)` takes the read as an async closure given the room, and `try_read_from` a closure that does not wait, rather than a reader type. base-endpoint's `ReadableStream` is the natural reader, but depending on base-endpoint would make every user of buffers depend on endpoints, including base-http's core crate, which does not today, and would keep endpoints from using buffers; a trait of this crate's own could not be implemented for base-endpoint's streams here. A closure fits any reader and keeps the future `Send` whenever the reader's is. Recommended.
+
+### Two sizing settings (proposed)
+
+Proposed on 2026-12-14: the read size and the room reserved are the only settings, and the reviewed buffer's retained room is dropped, since a larger read size keeps larger storage just as well. Recommended.
+
+## History
+
+The first stream buffer was base-scheduler's `Buffer`, on 2026-12-13, which hands its data out as shared bytes and lends its room; base-http's body frames were built on it. Review that day renamed it `StreamBuffer`, `SharedBytes` and `StreamBufferLoan`, moved its storage to counted heap blocks and jointly claimed pool slots, added the copy-or-share rule, and measured it. A second round made given data follow own data without sharing it, which brought 64 KiB responses given to base-http's writer level with the previous frame, and fixed a use-after-free while unwinding a failed growth. A third round made small pieces copied once move on without another copy. On 2026-12-14 the user moved buffers out of the scheduler, into this crate, with a contiguous buffer and a list instead of the fused type, and added the lease split to base-scheduler.
+
+## Scope
+
+`StreamBuffer`, `StreamBufferLoan`, `SharedBytes` and `SharedBytesList`, their storage, their tests, and this note. base-http's bodies on them are in base-http's body frames design.
+
+## Validation
+
+- `src/stream_buffer/tests.rs` covers reading and emptying, the room offered, sharing and copying, sharing within storage with room, compaction and growth, growth too large panicking with the buffer whole, shrinking and releasing, heap loans restored in place, by copy, after `clear` and after the buffer is dropped, pooled storage sharing into its slot and reclaiming it, falling back to the heap, pooled loans, reading through closures, and a seeded model check of random reads, takes, advances, loans, restores, in-place changes, clears and reservations against a plain vector, with heap and pooled storage.
+- `tests/shared_bytes.rs` covers every owner, ranges, mutability, comparison, hashing, threads and pool views; `tests/shared_bytes_list.rs` order, advancing, slices and sequences, and sharing or copying when taking; `tests/retention.rs` counts with an allocator what small pieces keep alive, as one test, so nothing else in the binary allocates while it counts.
+- Run `cargo test`, and under Miri with Stacked Borrows and with `-Zmiri-tree-borrows`, each in its own target directory, `cargo miri test`, and the model check with several values of `MIRI_SEED`, which reaches the program only with `-Zmiri-env-forward=MIRI_SEED` in `MIRIFLAGS`. CI runs both models as parallel jobs with seeds 1 to 3. Coverage stays at 100% of regions, and clippy and rustdoc pass with warnings denied.

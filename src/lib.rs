@@ -28,3 +28,8 @@ mod stream_buffer;
 pub use shared_bytes::SharedBytes;
 pub use shared_bytes_list::SharedBytesList;
 pub use stream_buffer::{StreamBuffer, StreamBufferLoan};
+
+/// Compiles and runs the readme examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../readme.md")]
+pub struct ReadmeDoctests;
