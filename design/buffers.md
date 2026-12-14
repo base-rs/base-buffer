@@ -74,7 +74,7 @@ Bytes shared without copying: an owner, and the address and length beside it, so
 
 ### `SharedBytesList`
 
-An ordered, growable list of `SharedBytes`, as an owned I/O vector: `push`, `len`, `count`, `iter`, `advance(n)` across segments after a write, and `take_front(limit)`, which shares the front segment, split when longer, unless it is a small part of a heap block or pool slot, more than twice its length, when it is copied. No floor applies there, and a piece that is all of its block but the block's rounding to 8 bytes counts as all of it, so a small piece copied once moves through further lists without another copy. It is an `IoBufSequence`, for owned vectored writes, and `fill_io_slices` fills `IoSlice`s for borrowed ones.
+An ordered, growable list of `SharedBytes`, as an owned I/O vector, keeping its first segment inline and later ones in a queue, so a list of one segment, as a body's single chunk is, never touches the queue: `push`, `len`, `count`, `iter`, returning a `SharedBytesListIter`, `advance(n)` across segments after a write, and `take_front(limit)`, which shares the front segment, split when longer, unless it is a small part of a heap block or pool slot, more than twice its length, when it is copied. No floor applies there, and a piece that is all of its block but the block's rounding to 8 bytes counts as all of it, so a small piece copied once moves through further lists without another copy. It is an `IoBufSequence`, for owned vectored writes, and `fill_io_slices` fills `IoSlice`s for borrowed ones.
 
 ## Rationale
 
