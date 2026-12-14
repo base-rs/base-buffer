@@ -13,7 +13,7 @@ use std::process::abort;
 use std::{
     mem::MaybeUninit,
     ptr::NonNull,
-    sync::atomic::{AtomicU32, Ordering, fence},
+    sync::atomic::{AtomicU32, Ordering},
 };
 #[cfg(test)]
 use tests::abort;
@@ -224,14 +224,22 @@ impl Block {
 }
 
 impl Drop for Block {
+    #[inline]
     fn drop(&mut self) {
-        if self.header().count.fetch_sub(1, Ordering::Release) != 1 {
-            return;
+        // The last handle frees the block. A handle the count shows alone
+        // is the last without a read-modify-write: no other handle is left
+        // to share it, nor to be dropped meanwhile, and the acquire load
+        // orders every earlier holder's accesses, released by its drop,
+        // before the deallocation. Otherwise the decrement both releases
+        // this handle's accesses and, when it was the last after all,
+        // acquires the others'.
+        let header = self.header();
+        if header.count.load(Ordering::Acquire) == 1
+            || header.count.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            // SAFETY: the last handle frees the allocation, once.
+            drop(unsafe { self.units() });
         }
-        // Every other holder's last access happens before the deallocation.
-        fence(Ordering::Acquire);
-        // SAFETY: the last handle frees the allocation, once.
-        drop(unsafe { self.units() });
     }
 }
 

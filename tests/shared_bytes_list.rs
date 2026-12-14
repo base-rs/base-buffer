@@ -50,6 +50,23 @@ fn advancing_crosses_segments() {
     list.advance(1);
     assert!(list.is_empty());
     assert!(catch_unwind(AssertUnwindSafe(|| list.advance(1))).is_err());
+    // Advancing past everything drops every segment at once.
+    let mut whole = crate::list(&[b"ab", b"cde", b"f"]);
+    whole.advance(6);
+    assert!(whole.is_empty() && whole.front().is_none());
+    whole.push(SharedBytes::from_static(b"g"));
+    assert_eq!((whole.len(), &whole.front().unwrap()[..]), (1, &b"g"[..]));
+}
+
+#[test]
+fn clearing_a_long_list_keeps_it_usable() {
+    // More segments than a cleared list keeps room for.
+    let mut list: SharedBytesList = (0..32).map(|_| SharedBytes::from_static(b"x")).collect();
+    assert_eq!(list.count(), 32);
+    list.clear();
+    assert!(list.is_empty());
+    list.push(SharedBytes::from_static(b"y"));
+    assert_eq!((list.len(), list.count()), (1, 1));
 }
 
 #[test]

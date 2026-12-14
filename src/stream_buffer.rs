@@ -34,9 +34,12 @@ const SHARE_FLOOR: usize = 512;
 /// The storage is a heap block, or, with [`with_pool`](Self::with_pool), a
 /// pool slot when one is free and large enough. Reading the data, filling the
 /// spare room and advancing perform no atomic operation; sharing performs one
-/// per piece handed out. An emptied buffer starts again at the front of its
-/// storage once nothing else holds it, and returns storage grown past twice
-/// its read size to that size.
+/// per piece handed out. Its first storage holds what its first use asks for,
+/// such as a read's room up to a limit, so that a buffer created for a small
+/// message allocates no more, and grows to the read size, at least, when a
+/// later use asks for more. An emptied buffer starts again at the front of
+/// its storage once nothing else holds it, and returns storage grown past
+/// twice its read size to that size.
 ///
 /// ```rust
 /// use base_buffer::StreamBuffer;
@@ -198,7 +201,8 @@ impl StreamBuffer {
         if self.head < self.tail
             && (self.head < self.split || matches!(self.storage, Storage::Lent(..)))
         {
-            self.relocate(self.len(), 0);
+            let length = self.len();
+            self.relocate(length, 0, self.size_for(length, 0));
         }
         // SAFETY: `head..tail` is initialized, within the storage, and the
         // buffer's alone to write: in a heap block, at or after `split`,
@@ -314,6 +318,7 @@ impl StreamBuffer {
     }
 
     /// Copy `bytes` after the data.
+    #[inline]
     pub fn extend(&mut self, bytes: &[u8]) {
         self.offered = self.tail;
         let length = bytes.len();
@@ -340,6 +345,7 @@ impl StreamBuffer {
     /// A reservation replaces the previous one rather than adding to it, and
     /// lasts until the next reservation or [`clear`](Self::clear); reserving
     /// 0 ends it.
+    #[inline]
     pub fn reserve(&mut self, room: usize) {
         self.offered = self.tail;
         self.reserved = room;
@@ -353,6 +359,7 @@ impl StreamBuffer {
     /// least 512 bytes and half of the storage, so that it keeps alive at
     /// most about twice its length, and copied into a heap block of its own
     /// otherwise. Empty when there is no data or `n` is 0.
+    #[inline]
     pub fn take_front(&mut self, n: usize) -> SharedBytes {
         self.offered = self.tail;
         let n = n.min(self.len());
@@ -403,6 +410,7 @@ impl StreamBuffer {
     /// nothing shared or lent holds it. A loan still out is not cancelled:
     /// restoring it adds what was read as the buffer's data, in place or by
     /// copy.
+    #[inline]
     pub fn clear(&mut self) {
         self.offered = self.tail;
         self.head = self.tail;
@@ -553,8 +561,29 @@ impl StreamBuffer {
 
     // After the data empties: start again at the storage's front once nothing
     // else holds it, and return storage grown past twice the read size, and
-    // past the room reserved, to that size.
+    // past the room reserved, to that size. The common case, a heap block
+    // the buffer alone holds, not lent and not grown past what it keeps, is
+    // decided here without an atomic operation; the rest is out of line.
+    #[inline]
     fn emptied(&mut self) {
+        if self.split == 0
+            && let Storage::Block(block) = &self.storage
+        {
+            let capacity = block.capacity();
+            if self.end == capacity
+                && capacity <= self.read_size.max(self.reserved).saturating_mul(2)
+            {
+                self.head = 0;
+                self.tail = 0;
+                self.offered = 0;
+                return;
+            }
+        }
+        self.emptied_slowly();
+    }
+
+    #[cold]
+    fn emptied_slowly(&mut self) {
         let kept = self.read_size.max(self.reserved);
         if self.reclaim() {
             if let Storage::Block(block) = &mut self.storage
@@ -592,6 +621,15 @@ impl StreamBuffer {
     // start, and in new storage otherwise, to which the data moves.
     #[cold]
     fn make_room(&mut self, room: usize) {
+        if let Storage::None = self.storage {
+            // The first storage, with nothing to keep, move or take back,
+            // holds what the first use asks for, as a vector would, so that
+            // a buffer created for a small message allocates no more; it
+            // grows to the read size, at least, when a later use asks for
+            // more.
+            self.relocate(0, room, room);
+            return;
+        }
         let length = self.len();
         let size = self.size_for(length, room);
         self.offered = self.tail;
@@ -601,7 +639,7 @@ impl StreamBuffer {
             }
             let Storage::Block(block) = &mut self.storage else {
                 // A pool slot too small for the room.
-                self.relocate(length, room);
+                self.relocate(length, room, size);
                 return;
             };
             if self.head > 0 {
@@ -643,7 +681,7 @@ impl StreamBuffer {
             self.offered = self.tail;
             return;
         }
-        self.relocate(length, room);
+        self.relocate(length, room, size);
     }
 
     // The size of storage for `length` bytes of data and `room` after it:
@@ -664,8 +702,8 @@ impl StreamBuffer {
     // Move the data to new storage with room for `room` bytes after it: a
     // pool slot when one is free and large enough, and a heap block
     // otherwise.
-    fn relocate(&mut self, length: usize, room: usize) {
-        let size = self.size_for(length, room);
+    // A heap block holds `size` bytes.
+    fn relocate(&mut self, length: usize, room: usize, size: usize) {
         let lease = self
             .pool
             .as_ref()

@@ -101,8 +101,17 @@ impl SharedBytesList {
     /// # Panics
     ///
     /// When `n` is longer than the list.
+    #[inline]
     pub fn advance(&mut self, mut n: usize) {
         assert!(n <= self.length, "advancing past the end of the list");
+        if n == self.length {
+            // All of it, as a write that took everything does, which is
+            // usually a segment or two: popping each costs less than the
+            // general truncation clearing would.
+            while self.segments.pop_front().is_some() {}
+            self.length = 0;
+            return;
+        }
         self.length -= n;
         while n > 0 {
             let front = self.segments.front_mut().expect("a segment");
@@ -121,6 +130,7 @@ impl SharedBytesList {
     /// is copied into a block of its own, so that a piece kept alive keeps
     /// at most about twice its length of storage. `None` when the list is
     /// empty or `limit` is 0.
+    #[inline]
     pub fn take_front(&mut self, limit: usize) -> Option<SharedBytes> {
         if limit == 0 {
             return None;
@@ -140,9 +150,12 @@ impl SharedBytesList {
     }
 
     /// Drop every segment, keeping the list's memory for a few of them.
+    #[inline]
     pub fn clear(&mut self) {
         self.segments.clear();
-        self.segments.shrink_to(KEPT);
+        if self.segments.capacity() > KEPT {
+            self.segments.shrink_to(KEPT);
+        }
         self.length = 0;
     }
 }
