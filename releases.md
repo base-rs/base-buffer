@@ -1,5 +1,23 @@
 # Releases
 
-## Unreleased
+## v0.1.0
 
 - Add `StreamBuffer`, a reusable contiguous buffer for a sequential byte source, with owned loans of its room for completion-based reads; `SharedBytes`, bytes shared without copying; and `SharedBytesList`, an ordered list of them for vectored writes. Pooled storage splits base-scheduler's pool leases, so this requires `base-scheduler` 0.6.8.
+- Return the 0.1.0 notes to Unreleased, so that the release can be prepared again with notes generated from the history, which the release check requires. ([#2](https://github.com/base-rs/base-buffer/pull/2))
+- Describe a lone handle's drop and the crate's coupling to base-scheduler, and add keywords and categories. ([ab186c1](https://github.com/base-rs/base-buffer/commit/ab186c17cf951fdd36d4ee758916b23bd15b2420))
+- Explain why a block's impossible capacity aborts, and why the abort is written inside unreachable. ([d08a70f](https://github.com/base-rs/base-buffer/commit/d08a70f008258a9c3f13d2d2ab005bc75d9d1964))
+- Let a list's segments iterate from either end, as a fused iterator. ([20ea5d7](https://github.com/base-rs/base-buffer/commit/20ea5d7bafa117a4c7870d361abdcb0c7d21d893))
+- Describe emptying a pool lease from which nothing was split without reclaiming it. ([6b3c934](https://github.com/base-rs/base-buffer/commit/6b3c934f6c32394b7c493e43d14b8c93ca0da809))
+- Start an emptied pool lease again at its slot's front without reclaiming it when nothing was split from it. ([882bc7d](https://github.com/base-rs/base-buffer/commit/882bc7dc106f32cfc28d0acc8eb3a81f40e37dda))
+- Describe a list's inline first segment in the buffers design. ([87267f2](https://github.com/base-rs/base-buffer/commit/87267f27f3ce4e23a3eac9bb6043c82181fb73d7))
+- Keep a list's first segment inline, so that a list of one segment, as a body's single chunk is, never touches its queue. ([923e15b](https://github.com/base-rs/base-buffer/commit/923e15ba2580166c8efb01f9c609b994288e4688))
+- Describe a buffer's first storage as holding what its first use asks for. ([7e89c94](https://github.com/base-rs/base-buffer/commit/7e89c94eae47b9e3b0b4bb25a76767a62f32ea8f))
+- Cut the per-piece cost of small pieces by inlining the hot paths, freeing a block its handle holds alone without a read-modify-write, sizing a buffer's first storage to its first use and dropping a whole list by popping. ([b4bfb01](https://github.com/base-rs/base-buffer/commit/b4bfb010e97802f54a3c06cdf7e67c8ef6ac03dc))
+- Commit a lockfile resolving base-scheduler 0.6.8 from crates.io, now that it is published, and update the release order. ([1e31961](https://github.com/base-rs/base-buffer/commit/1e31961211515bd4a9d979b706204c54c8321f20))
+- Abort rather than unwind if a block's capacity could not be recorded, withdraw the room offered on every change to the buffer, keep a lent slot in place when data_mut finds no data, and correct the design note's account of data below a lease's range, with its open question and the release order. ([9136de7](https://github.com/base-rs/base-buffer/commit/9136de797792223a3c8ecef509439a215896c588))
+- Name read_from's closure argument spare, as spare_up_to returns it, in the documentation, readme, tests and design, and record reading through an async closure as decided. ([72c881e](https://github.com/base-rs/base-buffer/commit/72c881e81887367e45887106b3b6aeb59ad39713))
+- Record a pool slot's size when the slot is taken, check filled against the room last offered, grow storage geometrically, write a pool slot only within its lease's range, compact within that range, release a lent slot on clear, and document read cancellation, reservations and frozen-view retention. ([cfc89ed](https://github.com/base-rs/base-buffer/commit/cfc89ed91ff25c75bb0434075ea1127d40b7b906))
+- Stop tracking a lockfile generated under the local base-scheduler path patch, and ignore .cargo, until base-scheduler 0.6.8 is published and a lockfile resolving against crates.io can be committed. ([5421138](https://github.com/base-rs/base-buffer/commit/54211385189eaca43d083d799c4db4f869b3707e))
+- Describe the crate in its readme, run the readme's example as a doctest, and record the buffers' design, decisions and history. ([548c06b](https://github.com/base-rs/base-buffer/commit/548c06bdd4c41b51ecfdff7c7a3b095afae12789))
+- Add StreamBuffer, a contiguous buffer with a cursor and owned loans of its room, SharedBytes, bytes shared without copying, and SharedBytesList, an ordered list of them for vectored writes, sharing large pieces of heap blocks and split pool leases and copying small ones. ([6d0b606](https://github.com/base-rs/base-buffer/commit/6d0b606e0479400bd9b0a5d9ed9d7054d225c901))
+- Add base-buffer's project files, task tooling and CI, with Miri under both aliasing models as parallel jobs, mirroring base-endpoint. ([cdcd477](https://github.com/base-rs/base-buffer/commit/cdcd4772a38be0877d169c240afb226c28b0c4fc))
