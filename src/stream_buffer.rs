@@ -764,17 +764,24 @@ impl StreamBuffer {
                 return;
             }
             let fits = self.capacity() - length >= room;
-            match self.storage {
-                Storage::Block(_) => {}
-                Storage::Vector(_) if fits => {}
+            // A block's data moves to the front only when it is no longer
+            // than the room before it, so that moving it costs no more than
+            // the room it frees, and data accumulated in pieces moves a
+            // bounded number of times overall; otherwise the block grows
+            // with the data where it is. A vector, which cannot grow, moves
+            // its data to its front whenever the room then fits, which costs
+            // what moving it to a block would, without the allocation.
+            let compact = match self.storage {
+                Storage::Block(_) => self.head > 0 && length <= self.head,
+                Storage::Vector(_) if fits => self.head > 0,
                 // A pool slot, or a vector, too small for the room: a vector
                 // is not grown, since its allocation is not a block's.
                 _ => {
                     self.relocate(length, room, size);
                     return;
                 }
-            }
-            if self.head > 0 {
+            };
+            if compact {
                 // SAFETY: both ranges are within the storage, which nothing
                 // else holds; `copy` allows them to overlap.
                 unsafe {
@@ -789,9 +796,12 @@ impl StreamBuffer {
                 self.offered = length;
                 self.front = 0;
             }
-            if let Storage::Block(block) = &mut self.storage
-                && block.capacity() - length < room
-            {
+            if matches!(self.storage, Storage::Block(_)) && self.capacity() - self.tail < room {
+                // Sized for the data where it is, after the room before it.
+                let size = self.size_for(self.tail, room);
+                let Storage::Block(block) = &mut self.storage else {
+                    unreachable!("a block")
+                };
                 block.resize(size);
                 self.base = block.bytes();
                 self.end = block.capacity();

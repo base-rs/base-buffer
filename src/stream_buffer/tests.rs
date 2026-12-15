@@ -148,6 +148,56 @@ fn a_unique_block_compacts_and_grows_in_place() {
     assert_eq!(buffer.data(), [5; 4]);
 }
 
+#[test]
+fn a_block_compacts_only_data_no_longer_than_the_room_before_it() {
+    // Data longer than the room before it stays where it is, and the block
+    // grows after it.
+    let mut buffer = StreamBuffer::with_read_size(R);
+    read(
+        &mut buffer,
+        &(0..R as u32).map(|i| i as u8).collect::<Vec<_>>(),
+    );
+    buffer.advance(R / 4);
+    buffer.reserve(R);
+    assert_eq!(buffer.head, R / 4);
+    assert!(buffer.capacity() >= R * 2);
+    let expected: Vec<u8> = (R as u32 / 4..R as u32).map(|i| i as u8).collect();
+    assert_eq!(buffer.data(), expected);
+    // Data no longer than the room before it moves to the front, and the
+    // block grows only if the room still does not fit.
+    buffer.advance(R / 2);
+    let capacity = buffer.capacity();
+    let length = buffer.len();
+    buffer.reserve(capacity - length);
+    assert_eq!(buffer.head, 0);
+    assert_eq!(buffer.capacity(), capacity);
+    assert_eq!(buffer.data(), &expected[R / 2..]);
+    buffer.reserve(capacity);
+    assert_eq!(buffer.head, 0);
+    assert!(buffer.capacity() >= capacity + length);
+    assert_eq!(buffer.data(), &expected[R / 2..]);
+}
+
+#[test]
+fn data_accumulated_in_pieces_moves_a_bounded_number_of_times() {
+    // A large message assembled from pieces, with a little consumed before
+    // it each time, as a decoder assembling a frame across reads does: it is
+    // never moved to the front while it is longer than what was consumed.
+    let mut buffer = StreamBuffer::with_read_size(R);
+    let mut moves = 0;
+    read(&mut buffer, &[1; 64]);
+    buffer.advance(16);
+    for _ in 0..64 {
+        let head = buffer.head;
+        buffer.extend(&[2; R / 2]);
+        if buffer.head < head {
+            moves += 1;
+        }
+    }
+    assert_eq!(moves, 0);
+    assert_eq!(buffer.len(), 48 + 64 * (R / 2));
+}
+
 // Storage too large for a block fails before the block is touched, so the
 // buffer keeps its data and frees its storage once.
 #[test]
