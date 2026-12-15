@@ -42,10 +42,6 @@ The [design](design/buffers.md) records the requirements, decisions and safety r
 
 See [releases.md](releases.md) for the full release history.
 
-### v0.1.0
-
-- Add `StreamBuffer`, a reusable contiguous buffer for a sequential byte source, with owned loans of its room for completion-based reads; `SharedBytes`, bytes shared without copying; and `SharedBytesList`, an ordered list of them for vectored writes. Pooled storage splits base-scheduler's pool leases, so this requires `base-scheduler` 0.6.8.
-
 <!-- bake-readme:releases:end -->
 
 ## See Also
