@@ -258,4 +258,13 @@ impl<'a> Iterator for SharedBytesListIter<'a> {
     }
 }
 
+impl DoubleEndedIterator for SharedBytesListIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.rest.next_back().or_else(|| self.first.take())
+    }
+}
+
 impl ExactSizeIterator for SharedBytesListIter<'_> {}
+
+impl std::iter::FusedIterator for SharedBytesListIter<'_> {}

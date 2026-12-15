@@ -133,3 +133,23 @@ fn small_parts_of_pool_slots_are_copied() {
     assert!(pool.try_acquire().is_some());
     assert_eq!(small, [0; 10]);
 }
+
+#[test]
+fn the_segments_iterate_from_either_end() {
+    fn assert_fused<I: std::iter::FusedIterator>(_: &I) {}
+    let list = list(&[b"a", b"bc", b"def"]);
+    let mut segments = list.iter();
+    assert_fused(&segments);
+    assert_eq!(segments.len(), 3);
+    assert_eq!(segments.next_back().unwrap(), b"def");
+    assert_eq!(segments.next().unwrap(), b"a");
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments.next_back().unwrap(), b"bc");
+    assert_eq!((segments.next(), segments.next_back()), (None, None));
+    assert_eq!(segments.size_hint(), (0, Some(0)));
+    let reversed: Vec<&[u8]> = list.iter().rev().map(|segment| &segment[..]).collect();
+    assert_eq!(reversed, [&b"def"[..], b"bc", b"a"]);
+    // One segment, kept inline, from the back.
+    let one = crate::list(&[b"only"]);
+    assert_eq!(one.iter().next_back().unwrap(), b"only");
+}
