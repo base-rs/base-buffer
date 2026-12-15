@@ -111,19 +111,23 @@ impl Block {
     unsafe fn take(units: Vec<Unit>, count: u32) -> Self {
         let mut units = std::mem::ManuallyDrop::new(units);
         let bytes = units.capacity() - 1;
-        // Every block is sized by `units_for`, which keeps its bytes' units
-        // within `u32`, and a vector's capacity is what it was asked for, so
-        // this never fails. Were a capacity ever too large for the header,
-        // unwinding would not be safe: in `resize`, the allocation has
-        // already moved while the block still points at the old one, which
-        // its drop would free again. So the process aborts, from within the
-        // macro's arguments, before the macro could panic.
+        // Unreachable: every block is sized by `units_for`, which keeps its
+        // bytes' units within `u32`, and a vector's capacity is what it was
+        // asked for.
+        //
+        // Abort rather than panic: were a capacity ever too large for the
+        // header, unwinding would not be safe, since in `resize` the
+        // allocation has already moved while the block still points at the
+        // old one, which its drop would free again.
+        //
+        // The abort is written as the argument of `unreachable!`, evaluated
+        // before the macro could panic, because the coverage gate excludes
+        // only `unreachable!` regions: a function of its own for the abort
+        // would be a region no test can reach. The lints allowed are the
+        // ones that form raises.
         #[allow(unreachable_code, clippy::diverging_sub_expression)]
         let Ok(after) = u32::try_from(bytes) else {
-            unreachable!(
-                "block capacity beyond its header{:?}",
-                std::process::abort()
-            )
+            unreachable!("aborting: {:?}", std::process::abort())
         };
         // SAFETY: a vector with capacity has a non-null, aligned buffer, whose
         // last unit is the header's.
