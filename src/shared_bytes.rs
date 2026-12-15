@@ -134,6 +134,16 @@ impl SharedBytes {
         }
     }
 
+    // A range of a vector a stream buffer was given, which no holder writes
+    // while it is shared.
+    pub(crate) fn from_vector(vector: Arc<Vec<u8>>, address: NonNull<u8>, length: usize) -> Self {
+        Self {
+            owner: Owner::Vec(vector),
+            address: BytePointer(address),
+            length,
+        }
+    }
+
     // A copy of `bytes` in a heap block of its own.
     pub(crate) fn copy(bytes: &[u8]) -> Self {
         let block = Block::allocate(bytes.len());
