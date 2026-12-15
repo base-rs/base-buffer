@@ -8,6 +8,8 @@ repository = "https://github.com/base-rs/base-buffer"
 description = "Reusable stream buffers and shared bytes for protocols built on Base scheduler capabilities"
 documentation = "https://docs.rs/base-buffer"
 readme = "readme.md"
+keywords = ["buffer", "bytes", "io", "zero-copy", "async"]
+categories = ["network-programming", "data-structures", "memory-management"]
 include = ["src/**", "tests/**", "design/**", "Cargo.toml", "readme.md", "license.md", "releases.md"]
 
 [dependencies]

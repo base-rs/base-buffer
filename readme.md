@@ -32,4 +32,6 @@ assert_eq!(output.count(), 2);
 - `SharedBytes` are bytes shared without copying, from a stream buffer, a pool's frozen views, vectors, `Arc`s or static slices; they are an `IoBuf`.
 - `SharedBytesList` is an ordered list of `SharedBytes`, an `IoBufSequence` for owned vectored writes, which also fills `IoSlice`s for borrowed ones.
 
+base-scheduler's types are part of this crate's interface, so a minor release of base-scheduler that changes them is a minor release of this crate too; the [design](design/buffers.md#compatibility) says which.
+
 The [design](design/buffers.md) records the requirements, decisions and safety rules.
