@@ -144,7 +144,9 @@ impl SharedBytes {
         }
     }
 
-    // A copy of `bytes` in a heap block of its own.
+    // A copy of `bytes` in a heap block of its own, built where the caller
+    // keeps it rather than moved there.
+    #[inline]
     pub(crate) fn copy(bytes: &[u8]) -> Self {
         let block = Block::allocate(bytes.len());
         let address = block.bytes().0;

@@ -423,7 +423,7 @@ impl StreamBuffer {
     /// least 512 bytes and half of the storage, so that it keeps alive at
     /// most about twice its length, and copied into a heap block of its own
     /// otherwise. Empty when there is no data or `n` is 0.
-    #[inline]
+    #[inline(always)]
     pub fn take_front(&mut self, n: usize) -> SharedBytes {
         self.offered = self.tail;
         let n = n.min(self.len());
@@ -743,6 +743,8 @@ impl StreamBuffer {
     // start, and in new storage otherwise, to which the data moves.
     #[cold]
     fn make_room(&mut self, room: usize) {
+        // Whether the storage was needed lately, before this need counts.
+        let needed = self.idle == 0;
         // Storage that must make room is needed, whether or not it grows.
         self.idle = 0;
         if let Storage::None = self.storage {
@@ -815,6 +817,16 @@ impl StreamBuffer {
             self.front = self.split;
             return;
         }
+        // Heap storage others hold, as when a message kept took it whole,
+        // moves to storage as large as it was while it was needed, within the
+        // limit on what is kept, so that the next such message does not grow
+        // it again from the read size.
+        let size = match self.storage {
+            Storage::Block(_) | Storage::Vector(_) if needed && self.capacity() <= KEPT_LIMIT => {
+                size.max(self.capacity())
+            }
+            _ => size,
+        };
         self.relocate(length, room, size);
     }
 

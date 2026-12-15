@@ -72,6 +72,7 @@ pub(crate) const HEADER: usize = size_of::<Header>();
 type Unit = MaybeUninit<Header>;
 
 // The units holding a header and at least `capacity` bytes.
+#[inline]
 fn units_for(capacity: usize) -> usize {
     Some(capacity.div_ceil(HEADER))
         .filter(|&units| units <= u32::MAX as usize)
@@ -97,6 +98,7 @@ unsafe impl Sync for Block {}
 impl Block {
     /// A new block of at least `capacity` bytes, rounded up to whole units,
     /// with one holder.
+    #[inline]
     pub(crate) fn allocate(capacity: usize) -> Self {
         let units = Vec::<Unit>::with_capacity(units_for(capacity));
         // SAFETY: the vector's allocation holds at least the header's unit,
@@ -108,6 +110,7 @@ impl Block {
     //
     // SAFETY: the allocation must not be in use elsewhere; the vector is
     // forgotten here and freed by the block.
+    #[inline]
     unsafe fn take(units: Vec<Unit>, count: u32) -> Self {
         let mut units = std::mem::ManuallyDrop::new(units);
         let bytes = units.capacity() - 1;

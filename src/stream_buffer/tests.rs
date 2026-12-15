@@ -862,3 +862,31 @@ fn adopting_releases_a_pool_slot_and_a_lent_one() {
     buffer.restore(loan, n);
     assert_eq!(buffer.data(), b"vlent");
 }
+
+#[test]
+fn storage_others_hold_moves_to_storage_as_large_while_it_is_needed() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    buffer.reserve(R * 8);
+    read(&mut buffer, &vec![1; R * 8]);
+    buffer.reserve(0);
+    let grown = buffer.capacity();
+    // A piece takes all of it; the next data moves to storage as large.
+    let piece = buffer.take_front(R * 8);
+    read(&mut buffer, &[2; 8]);
+    assert_eq!(buffer.capacity(), grown);
+    assert!(!shares(&buffer, &piece));
+    // Not needed lately, storage others hold moves to storage of the size
+    // the data asks for.
+    let mut buffer = StreamBuffer::with_read_size(R);
+    buffer.reserve(R * 8);
+    read(&mut buffer, &vec![1; R * 4]);
+    buffer.reserve(0);
+    let grown = buffer.capacity();
+    let piece = buffer.take_front(R * 4);
+    read(&mut buffer, &[3; 8]);
+    buffer.advance(8);
+    read(&mut buffer, &vec![4; R * 4]);
+    assert!(buffer.capacity() < grown);
+    assert_eq!(buffer.data(), vec![4; R * 4]);
+    assert_eq!(piece, vec![1; R * 4]);
+}
