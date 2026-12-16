@@ -220,8 +220,9 @@ fn an_emptied_buffer_returns_storage_grown_past_twice_its_read_size() {
     let mut buffer = StreamBuffer::with_read_size(R);
     buffer.reserve(R * 8);
     read(&mut buffer, &vec![6; R * 8]);
+    buffer.reserve(0);
     // Needed by the data it held, it is kept while large data keeps coming.
-    buffer.clear();
+    buffer.advance(R * 8);
     let grown = buffer.capacity();
     assert!(grown >= R * 8);
     for _ in 0..SHRINK_AFTER * 2 {
@@ -877,10 +878,11 @@ fn an_adopted_vector_shares_lends_and_is_reclaimed() {
     assert!(buffer.data().iter().all(|&byte| byte == 2));
     // A large vector, once it is not needed, is released.
     for _ in 0..SHRINK_AFTER {
-        buffer.clear();
+        let length = buffer.len();
+        buffer.advance(length);
         read(&mut buffer, &[3; 4]);
     }
-    buffer.clear();
+    buffer.advance(4);
     assert_eq!(buffer.capacity(), 0);
     // Shared, it is released at once when past the limit on what is kept.
     let mut buffer = StreamBuffer::with_read_size(R);
@@ -939,4 +941,65 @@ fn storage_others_hold_moves_to_storage_as_large_while_it_is_needed() {
     assert!(buffer.capacity() < grown);
     assert_eq!(buffer.data(), vec![4; R * 4]);
     assert_eq!(piece, vec![1; R * 4]);
+}
+
+#[test]
+fn clearing_returns_grown_storage_at_once() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    buffer.reserve(R * 8);
+    read(&mut buffer, &vec![1; R * 8]);
+    buffer.clear();
+    assert!(buffer.capacity() <= R * 2);
+    // Shared, it is released, and the piece keeps it.
+    buffer.reserve(R * 8);
+    read(&mut buffer, &vec![2; R * 8]);
+    let piece = buffer.take_front(R * 4);
+    buffer.clear();
+    assert_eq!(buffer.capacity(), 0);
+    assert_eq!(piece, vec![2; R * 4]);
+    // An adopted vector past twice the read size is released too.
+    buffer.adopt(vec![3; R * 4]);
+    buffer.clear();
+    assert_eq!(buffer.capacity(), 0);
+    // Storage within twice the read size is kept.
+    read(&mut buffer, &[4; 8]);
+    let capacity = buffer.capacity();
+    buffer.clear();
+    assert_eq!(buffer.capacity(), capacity);
+}
+
+#[test]
+fn an_appender_adds_without_changing_the_data() {
+    let mut buffer = StreamBuffer::with_read_size(R);
+    read(&mut buffer, b"kept");
+    let mut appender = buffer.appender();
+    assert_eq!((appender.len(), appender.is_empty()), (4, false));
+    assert_eq!(appender.read_size(), R);
+    assert!(appender.capacity() >= 4);
+    let spare = appender.spare_up_to(2);
+    spare.copy_from_slice(b", ");
+    appender.filled(2);
+    let n = appender.spare().len();
+    assert!(n > 0);
+    appender
+        .try_read_from(3, |spare: &mut [u8]| {
+            spare.copy_from_slice(b"one");
+            Ok::<_, ()>(3)
+        })
+        .unwrap();
+    futures_lite::future::block_on(appender.read_from(4, async |spare: &mut [u8]| {
+        spare[..4].copy_from_slice(b" two");
+        Ok::<_, ()>(4)
+    }))
+    .unwrap();
+    appender.extend(b" three");
+    appender.adopt(b" four".to_vec());
+    let loan = appender.lend_up_to(5);
+    let (n, loan) = owned_read(loan, b" five");
+    appender.restore(loan, n);
+    let loan = appender.lend();
+    appender.restore(loan, 0);
+    assert!(format!("{appender:?}").starts_with("StreamBufferAppender"));
+    // The data is unchanged, wherever growing the storage moved it.
+    assert_eq!(buffer.data(), b"kept, one two three four five");
 }

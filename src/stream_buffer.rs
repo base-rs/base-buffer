@@ -7,7 +7,12 @@ use crate::{
     shared_bytes::bounded,
 };
 use base_scheduler::{BufferLease, FrozenBuffer, HeapBufferPool, IoBuf, IoBufMut};
-use std::{fmt, ptr::NonNull, sync::Arc};
+use std::{
+    fmt,
+    panic::{RefUnwindSafe, UnwindSafe},
+    ptr::NonNull,
+    sync::Arc,
+};
 
 // Own data taken with `take_front` is shared only when the piece is at least
 // this long, and at least half of its storage, so that a shared piece keeps
@@ -381,7 +386,10 @@ impl StreamBuffer {
     /// them. Storage the buffer held before it takes the vector is released:
     /// a heap block freed once nothing it shared holds it, a pool slot
     /// returned to its pool. The vector's spare capacity is room for reads,
-    /// and data the buffer shares from it keeps the vector alive.
+    /// and data the buffer shares from it keeps the vector alive. Once taken,
+    /// the vector's own length means nothing: the buffer tracks its data
+    /// itself. An empty vector adds nothing and is dropped, whatever its
+    /// capacity.
     pub fn adopt(&mut self, data: Vec<u8>) {
         if !self.is_empty() || data.is_empty() {
             self.extend(&data);
@@ -473,20 +481,28 @@ impl StreamBuffer {
         }
     }
 
-    /// Drop the data and the room reserved, keeping the read size. Heap
-    /// storage is kept for the next use; a pool slot returns to the pool once
-    /// nothing shared or lent holds it. A loan still out is not cancelled:
-    /// restoring it adds what was read as the buffer's data, in place or by
-    /// copy.
+    /// Drop the data and the room reserved, keeping the read size: the owner
+    /// is done with the data. Heap storage of up to twice the read size is
+    /// kept for the next use, and storage grown past it is returned to the
+    /// read size at once, rather than kept while it keeps being needed as when
+    /// the data empties, so an owner that clears its buffer when it goes idle
+    /// gives the memory back; a pool slot returns to the pool once nothing
+    /// shared or lent holds it. A loan still out is not cancelled: restoring
+    /// it adds what was read as the buffer's data, in place or by copy.
     #[inline]
     pub fn clear(&mut self) {
         self.offered = self.tail;
         self.head = self.tail;
         self.reserved = 0;
-        if let Storage::Lease(..) | Storage::Lent(..) = self.storage {
-            self.release();
-        } else {
-            self.emptied();
+        match self.storage {
+            Storage::Lease(..) | Storage::Lent(..) => self.release(),
+            Storage::Block(_) | Storage::Vector(_)
+                if self.capacity() > self.read_size.saturating_mul(2) =>
+            {
+                self.idle = 0;
+                self.return_storage(self.read_size, true);
+            }
+            _ => self.emptied(),
         }
     }
 
@@ -673,6 +689,12 @@ impl StreamBuffer {
     fn emptied_slowly(&mut self) {
         let kept = self.read_size.max(self.reserved);
         let shrink = self.shrinks(kept);
+        self.return_storage(kept, shrink);
+    }
+
+    // Start again at the storage's front once nothing else holds it, and
+    // return heap storage to `kept` when `shrink`.
+    fn return_storage(&mut self, kept: usize, shrink: bool) {
         if self.reclaim() {
             // Only heap storage shrinks: a block is resized, and a vector,
             // which is not, is released, so that the next use takes a block
@@ -904,13 +926,199 @@ impl StreamBuffer {
 impl From<Vec<u8>> for StreamBuffer {
     /// A buffer whose storage is the vector and whose data its bytes, reading
     /// 16 KiB at a time once it needs more room, as
-    /// [`adopt`](StreamBuffer::adopt) takes it.
+    /// [`adopt`](StreamBuffer::adopt) takes it; an empty vector is dropped,
+    /// leaving a new buffer.
     fn from(data: Vec<u8>) -> Self {
         let mut buffer = Self::new();
         buffer.adopt(data);
         buffer
     }
 }
+
+impl StreamBuffer {
+    /// Borrow the buffer for adding data only, as an owner hands its buffer
+    /// out for feeding: the [`StreamBufferAppender`] reads into the spare room
+    /// and adds bytes after the data, but can neither change nor consume the
+    /// data already there.
+    #[inline]
+    pub fn appender(&mut self) -> StreamBufferAppender<'_> {
+        StreamBufferAppender { buffer: self }
+    }
+}
+
+/// A [`StreamBuffer`] borrowed for adding data only: reads fill its spare room
+/// and bytes are added after its data, but the data already there is neither
+/// changed nor consumed, so an owner that has parsed or checked it can hand
+/// the buffer out for feeding and rely on it afterwards. A protocol decoder
+/// keeping its input in a stream buffer exposes it this way, so that every
+/// such decoder is fed alike, with each copy explicit in the method called.
+///
+/// It offers only additions, [`spare_up_to`](Self::spare_up_to) and
+/// [`filled`](Self::filled), [`read_from`](Self::read_from),
+/// [`try_read_from`](Self::try_read_from), [`extend`](Self::extend),
+/// [`adopt`](Self::adopt), and [`lend`](Self::lend) and
+/// [`restore`](Self::restore), with queries that help feeding. Nothing that
+/// changes or consumes data is reachable through it:
+///
+/// ```compile_fail
+/// let mut buffer = base_buffer::StreamBuffer::new();
+/// buffer.appender().data_mut();
+/// ```
+///
+/// ```compile_fail
+/// let mut buffer = base_buffer::StreamBuffer::new();
+/// buffer.appender().advance(1);
+/// ```
+///
+/// ```rust
+/// use base_buffer::StreamBuffer;
+///
+/// let mut buffer = StreamBuffer::new();
+/// buffer.extend(b"parsed");
+/// let mut appender = buffer.appender();
+/// appender.extend(b" and more");
+/// appender.adopt(b" given".to_vec());
+/// assert_eq!(buffer.data(), b"parsed and more given");
+/// ```
+pub struct StreamBufferAppender<'a> {
+    buffer: &'a mut StreamBuffer,
+}
+
+impl StreamBufferAppender<'_> {
+    /// The spare room after the data, as [`StreamBuffer::spare`] offers it.
+    #[inline]
+    pub fn spare(&mut self) -> &mut [u8] {
+        self.buffer.spare()
+    }
+
+    /// The spare room after the data, at most `limit` bytes, as
+    /// [`StreamBuffer::spare_up_to`] offers it.
+    #[inline]
+    pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8] {
+        self.buffer.spare_up_to(limit)
+    }
+
+    /// Mark bytes of the spare room last offered as data, as
+    /// [`StreamBuffer::filled`] does.
+    ///
+    /// # Panics
+    ///
+    /// When `n` is longer than the room offered.
+    #[inline]
+    pub fn filled(&mut self, n: usize) {
+        self.buffer.filled(n);
+    }
+
+    /// Fill spare room with one read, as [`StreamBuffer::read_from`] does.
+    ///
+    /// # Panics
+    ///
+    /// When `read` returns more than the room it was given.
+    pub async fn read_from<E>(
+        &mut self,
+        limit: usize,
+        read: impl AsyncFnOnce(&mut [u8]) -> Result<usize, E>,
+    ) -> Result<usize, E> {
+        self.buffer.read_from(limit, read).await
+    }
+
+    /// Fill spare room with one read that does not wait, as
+    /// [`StreamBuffer::try_read_from`] does.
+    ///
+    /// # Panics
+    ///
+    /// When `read` returns more than the room it was given.
+    pub fn try_read_from<E>(
+        &mut self,
+        limit: usize,
+        read: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+    ) -> Result<usize, E> {
+        self.buffer.try_read_from(limit, read)
+    }
+
+    /// Copy `bytes` after the data, as [`StreamBuffer::extend`] does.
+    #[inline]
+    pub fn extend(&mut self, bytes: &[u8]) {
+        self.buffer.extend(bytes);
+    }
+
+    /// Add a vector's bytes after the data, taking the vector as the storage
+    /// when there is no data, as [`StreamBuffer::adopt`] does.
+    #[inline]
+    pub fn adopt(&mut self, data: Vec<u8>) {
+        self.buffer.adopt(data);
+    }
+
+    /// Lend the spare room for a completion-based read, as
+    /// [`StreamBuffer::lend`] does.
+    #[inline]
+    pub fn lend(&mut self) -> StreamBufferLoan {
+        self.buffer.lend()
+    }
+
+    /// Lend at most `limit` bytes of spare room, as
+    /// [`StreamBuffer::lend_up_to`] does.
+    #[inline]
+    pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan {
+        self.buffer.lend_up_to(limit)
+    }
+
+    /// Add the bytes a read filled in a loan after the data, as
+    /// [`StreamBuffer::restore`] does.
+    ///
+    /// # Panics
+    ///
+    /// When `n` is longer than the loan.
+    #[inline]
+    pub fn restore(&mut self, loan: StreamBufferLoan, n: usize) {
+        self.buffer.restore(loan, n);
+    }
+
+    /// The length of the data.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Whether there is no data.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    /// How much room a read is offered, unless more is reserved.
+    #[inline]
+    pub fn read_size(&self) -> usize {
+        self.buffer.read_size()
+    }
+
+    /// The size of the storage, data and room together.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.buffer.capacity()
+    }
+}
+
+impl fmt::Debug for StreamBufferAppender<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StreamBufferAppender")
+            .field("buffer", &self.buffer)
+            .finish()
+    }
+}
+
+// A buffer keeps its invariants across a panic: its methods check what they
+// are given before changing anything, a block that cannot grow is left whole,
+// and a reader's closure that panics leaves nothing marked filled. A pool
+// slot's bytes are cells only so that slots can be written separately, and
+// the pool changes a slot's ownership in single atomic operations, so nothing
+// a panic interrupts is observable afterwards. The automatic traits are lost
+// only through those cells.
+impl UnwindSafe for StreamBuffer {}
+impl RefUnwindSafe for StreamBuffer {}
+impl UnwindSafe for StreamBufferLoan {}
+impl RefUnwindSafe for StreamBufferLoan {}
 
 impl fmt::Debug for StreamBuffer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

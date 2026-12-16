@@ -198,3 +198,12 @@ fn a_piece_of_a_block_is_mutable_only_while_it_is_the_only_holder() {
     drop(clone);
     assert!(piece.as_mut_slice().is_some());
 }
+
+#[test]
+fn the_buffers_are_unwind_safe() {
+    fn both<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    both::<base_buffer::SharedBytes>();
+    both::<base_buffer::SharedBytesList>();
+    both::<base_buffer::StreamBuffer>();
+    both::<base_buffer::StreamBufferLoan>();
+}

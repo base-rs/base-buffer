@@ -169,6 +169,9 @@ impl SharedBytes {
         let capacity = match &self.owner {
             Owner::Block(block) => block.capacity(),
             Owner::Frozen { capacity, .. } => *capacity,
+            // A vector keeps its whole allocation alive, as a stream buffer
+            // that adopted it shares it.
+            Owner::Vec(vector) => vector.capacity(),
             _ => return true,
         };
         bounded(self.length, capacity)
@@ -303,6 +306,14 @@ pub(crate) fn bounded(n: usize, capacity: usize) -> bool {
 fn pointer(bytes: &[u8]) -> BytePointer {
     BytePointer(NonNull::from(bytes).cast())
 }
+
+// Shared bytes are read only through the address they keep, never through
+// their owner, which is only dropped: an owner's interior mutability, such as
+// a pool slot's cells or a foreign owner's, is never reached, so a panic
+// leaves nothing observable broken. The automatic traits are lost only
+// through those owners' types.
+impl std::panic::UnwindSafe for SharedBytes {}
+impl std::panic::RefUnwindSafe for SharedBytes {}
 
 // SAFETY: every owner keeps the bytes at the address alive and unchanged while
 // any `SharedBytes` holds it, and moving a `SharedBytes` moves only the owner's

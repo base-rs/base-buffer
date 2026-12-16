@@ -45,6 +45,7 @@ impl StreamBuffer {
     pub fn is_empty(&self) -> bool;
     pub fn capacity(&self) -> usize;
     pub fn clear(&mut self);
+    pub fn appender(&mut self) -> StreamBufferAppender<'_>;
 
     pub fn lend(&mut self) -> StreamBufferLoan;
     pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan;
@@ -52,6 +53,24 @@ impl StreamBuffer {
 }
 
 impl From<Vec<u8>> for StreamBuffer;
+
+// Adds data only: the data already in the buffer is neither changed nor consumed.
+impl StreamBufferAppender<'_> {
+    pub fn spare(&mut self) -> &mut [u8];
+    pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8];
+    pub fn filled(&mut self, n: usize);
+    pub async fn read_from<E>(&mut self, limit: usize, read: impl AsyncFnOnce(&mut [u8]) -> Result<usize, E>) -> Result<usize, E>;
+    pub fn try_read_from<E>(&mut self, limit: usize, read: impl FnOnce(&mut [u8]) -> Result<usize, E>) -> Result<usize, E>;
+    pub fn extend(&mut self, bytes: &[u8]);
+    pub fn adopt(&mut self, data: Vec<u8>);
+    pub fn lend(&mut self) -> StreamBufferLoan;
+    pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan;
+    pub fn restore(&mut self, loan: StreamBufferLoan, n: usize);
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+    pub fn read_size(&self) -> usize;
+    pub fn capacity(&self) -> usize;
+}
 ```
 
 - **Fields.** Thirteen: the storage, with a pool slot's size recorded when the slot is taken, its first byte's address, the cursor's `head`, `tail` and `end`, the end of the room last offered, `split`, before which bytes may be held by others, the initialized length, the read size, the room reserved, where the data started after the storage last emptied or moved it, the emptyings in a row that did not need grown storage, and the pool. The data is `head..tail` and the room `tail..end`, where `end` is the storage's capacity, or `tail` while a loan holds the room.
@@ -59,7 +78,8 @@ impl From<Vec<u8>> for StreamBuffer;
 - **Reading.** `spare_up_to(limit)` offers the read size or the room reserved, whichever is larger, at most `limit`, after making room; `filled(n)` marks what a read filled, checked against the room `spare_up_to` last offered, which any other change to the buffer withdraws, so a reader that reports more than it read never turns bytes it did not write, such as a pool slot's earlier tenant's, into data. `read_from(limit, read)` does both around one read, given as an async closure of the spare room, so any reader fits: `buffer.read_from(limit, async |spare| stream.read_into(spare, &cancellation).await)`. It is an async closure because the read's future borrows `spare`; a plain closure returning that future is not general over the slice's lifetime and does not compile. `try_read_from` does the same with a read that does not wait: `buffer.try_read_from(limit, |spare| stream.try_read_into(spare))`. A read's result is the buffer's once it returns, so progress wins over cancellation, and a dropped future marks nothing filled; the closure must transfer bytes only within the poll that returns them, so a completion-based reader uses a loan instead.
 - **Taking.** `take_front(n)` returns up to `n` bytes from the front as `SharedBytes`. It shares a piece of at least a floor of 512 bytes and at least half of the storage's capacity, and copies any other piece into a heap block of its own length. Once data is shared, the buffer writes only after it.
 - **Room.** When the room after the data is short, the buffer reuses its storage if nothing else holds it: a heap block moves its data to the front only when the data is no longer than the room before it, so that moving it costs no more than the room it frees and data accumulated in pieces, as a frame assembled across reads, moves a bounded number of times, and otherwise grows with the data where it is; an adopted vector, which cannot grow, moves its data to its front when the room then fits; with a pool lease whose split views remain, it moves the data to the start of the lease's range when the room fits there; and otherwise it moves the data to new storage. Storage that must grow grows to at least twice its capacity, and to at least the read size, so data accumulated without a reservation moves a logarithmic number of times, and the emptying rule returns it to the read size. A buffer's first storage holds what its first use asks for, a read's room up to its limit, a reservation or a copy, as a vector's would, so a buffer created for a 1 KiB message allocates 1 KiB, which malloc serves from its per-thread cache, where the whole read size would not be. Growing a heap block in place that cannot be represented or allocated panics with the buffer whole; moving to new storage that cannot be allocated aborts, as a vector's allocation does.
-- **Emptying.** When the data empties, the buffer starts again at its storage's front once nothing else holds it, without an atomic operation for heap storage it alone holds or a pool lease from which nothing was split. Heap storage grown past twice the size it keeps, its read size or the room reserved, shrinks lazily: it is kept while it keeps being needed, and returned to that size once 16 emptyings in a row found no data reaching past twice that size since the previous one and the storage made no room meanwhile, or at once when it is larger than 4 MiB. A heap block is resized, and a vector, which is not, released; shared heap storage that shrinks is released, and its holders free it. Heap storage that must move because others hold it, as when a kept message took all of it, moves to storage as large as it was while it was needed, within the cap, so that a run of large messages kept one after another does not grow the storage again from the read size for each. `clear` drops the data and the room reserved, and returns a pool slot to its pool.
+- **Emptying.** When the data empties, the buffer starts again at its storage's front once nothing else holds it, without an atomic operation for heap storage it alone holds or a pool lease from which nothing was split. Heap storage grown past twice the size it keeps, its read size or the room reserved, shrinks lazily: it is kept while it keeps being needed, and returned to that size once 16 emptyings in a row found no data reaching past twice that size since the previous one and the storage made no room meanwhile, or at once when it is larger than 4 MiB. A heap block is resized, and a vector, which is not, released; shared heap storage that shrinks is released, and its holders free it. Heap storage that must move because others hold it, as when a kept message took all of it, moves to storage as large as it was while it was needed, within the cap, so that a run of large messages kept one after another does not grow the storage again from the read size for each. `clear` drops the data and the room reserved, returns heap storage grown past twice the read size to the read size at once, since the owner is done with the data, and returns a pool slot to its pool: an owner that clears its buffer when it goes idle gives the memory back, while one that just stops reading keeps its storage, up to the 4 MiB cap, until the data next empties.
+- **Appending.** `appender()` borrows the buffer as a `StreamBufferAppender`, which offers only additions, reads into the spare room, `extend`, `adopt` and loans, with queries for feeding, and nothing that changes or consumes the data. An owner that has parsed or checked its data, as a decoder that checked text it will later offer as `&str` without checking again, hands its buffer out for feeding this way and relies on the data afterwards; it is safe code, a borrow of the buffer with fewer methods.
 - **Adopting.** `adopt(vec)` adds a vector's bytes after the data, taking the vector itself as the storage, without a copy, when the buffer has no data, and copying its bytes otherwise; `From<Vec<u8>>` builds a buffer that way. The vector is kept behind an `Arc`, and written as a heap block is: through the address taken from it when it was given, without a reference to its bytes, after the ranges it shared or lent, which hold the `Arc` too, and reclaimed with `Arc::get_mut`, which acquires every other holder's release. Its spare capacity is room for reads; room it cannot hold, after compacting its data to the front, moves the data to a heap block, since a vector's allocation is not a block's. Storage the buffer held before is released.
 
 ### Storage
@@ -175,7 +195,23 @@ Decided by the user on 2026-12-16, as proposed the day before: a vector is taken
 
 ### Compacting no more than is freed
 
-Decided by the user on 2026-12-16, for 0.1.1: a heap block moves its data to the front of its storage only when the data is no longer than the room before it, and grows otherwise. A WebSocket decoder assembling a 1 MiB frame from sixteen 64 KiB pieces had moved it to the front each time it ran out of room, up to a megabyte at a time, costing 16% more than a decoder copying the frame once; moving at most what is freed bounds the copying to the data's length overall, as a deque's growth does, at the cost of storage up to about twice the data while it accumulates. A pool lease still compacts within its slot, which cannot grow.
+Decided by the user on 2026-12-16, for 0.1.1: a heap block moves its data to the front of its storage only when the data is no longer than the room before it, and grows otherwise. A WebSocket decoder assembling a 1 MiB frame from sixteen 64 KiB pieces had moved it to the front each time it ran out of room, up to a megabyte at a time, costing 16% more than a decoder copying the frame once; moving at most what is freed bounds the copying to the data's length overall, as a deque's growth does, at the cost of storage of up to about four times the data while it accumulates, since a block that grows doubles its capacity and the room before the data, as long as the data, is kept. A pool lease still compacts within its slot, which cannot grow.
+
+### Clearing returns grown storage
+
+Decided by the user on 2026-12-17, after review: `clear` returns heap storage grown past twice the read size to the read size at once, since the owner is done with the current data, while lazy shrinking still applies as the data empties during use. An owner that clears when it goes idle gives the memory back; one that just stops reading keeps its storage, up to the 4 MiB cap.
+
+### An appender for feeding
+
+Decided by the user on 2026-12-17, after a review found that a WebSocket decoder handing out its `&mut StreamBuffer` let safe code change text it had checked and would offer as `&str` without checking again: `StreamBuffer::appender` borrows the buffer as a `StreamBufferAppender<'a>`, which offers only additions, `spare_up_to` and `filled`, `read_from` and `try_read_from`, `extend`, `adopt`, and `lend` and `restore`, with read-only queries for feeding, its length, read size and capacity. Nothing that changes or consumes data, `data_mut`, `advance`, `take_front`, `clear` or the buffer itself, is reachable through it, which compile-fail doctests check. Every base-buffer protocol decoder exposes its input this way, so each is fed alike.
+
+### Unwind safety
+
+Decided on 2026-12-17, after review found that `StreamBuffer`, `SharedBytes` and `SharedBytesList` had lost `UnwindSafe` and `RefUnwindSafe`, and with them the types holding them, such as the WebSocket decoder: the crate implements both for `StreamBuffer`, `StreamBufferLoan` and `SharedBytes`, and `SharedBytesList` regains them through them. They were lost only through types whose interior mutability the crate never reaches across a panic: a pool slot's bytes are cells so that slots can be written separately, and the pool changes a slot's ownership in single atomic operations; a foreign owner of shared bytes is never called after the bytes' address is taken, only dropped. The buffer checks what it is given before changing anything, leaves a block that cannot grow whole, and marks nothing filled when a reader's closure panics. A test checks the traits.
+
+### Bounded retention for adopted vectors
+
+Fixed on 2026-12-17, after review: a piece of shared bytes owned by a vector counts the vector's capacity as the storage it keeps alive, so that a small piece of a large adopted vector, taken from a list, is copied rather than kept as a view, as for a heap block.
 
 ### Possible: completing a unit from an owned vector
 

@@ -153,3 +153,23 @@ fn the_segments_iterate_from_either_end() {
     let one = crate::list(&[b"only"]);
     assert_eq!(one.iter().next_back().unwrap(), b"only");
 }
+
+#[test]
+fn a_small_piece_of_an_adopted_vector_is_copied_when_taken() {
+    // A buffer that adopted a large vector shares its data from it; a small
+    // piece of that data taken from a list must not keep the vector alive.
+    let mut data = Vec::with_capacity(1 << 20);
+    data.resize(600 << 10, 7u8);
+    let mut buffer = base_buffer::StreamBuffer::from(data);
+    let all = buffer.take_front(600 << 10);
+    let mut list = SharedBytesList::new();
+    list.push(all.clone());
+    let piece = list.take_front(10).unwrap();
+    assert_eq!(&piece[..], &[7; 10]);
+    let start = all.as_ptr() as usize;
+    let address = piece.as_ptr() as usize;
+    assert!(
+        address < start || address >= start + all.len(),
+        "a view of the vector"
+    );
+}
