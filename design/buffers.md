@@ -211,7 +211,7 @@ Decided on 2026-12-17, after review found that `StreamBuffer`, `SharedBytes` and
 
 ### Bounded retention for adopted vectors
 
-Fixed on 2026-12-17, after review: a piece of shared bytes owned by a vector counts the vector's capacity as the storage it keeps alive, so that a small piece of a large adopted vector, taken from a list, is copied rather than kept as a view, as for a heap block.
+Fixed on 2026-12-17, after review: bytes a stream buffer shares from a vector it adopted as its storage are owned as adopted storage, distinct from a vector given as data, and count the vector's capacity as the storage they keep alive, so that a small piece of them taken from a list is copied rather than kept as a view, as for a heap block. A vector given as data, through `SharedBytes::from`, is still all data, and its pieces are shared whatever their size and its spare capacity, as a channel and an HTTP/2 writer rely on.
 
 ### Possible: completing a unit from an owned vector
 

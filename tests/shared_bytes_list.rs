@@ -183,3 +183,16 @@ fn a_piece_of_static_bytes_is_taken_without_a_copy() {
     let piece = list.take_front(10).unwrap();
     assert_eq!(piece.as_ptr(), BYTES.as_ptr());
 }
+
+#[test]
+fn a_piece_of_a_given_vector_is_taken_without_a_copy() {
+    // A vector given as data is all data, so its pieces are shared, however
+    // small, and whatever capacity it has spare.
+    let mut data = Vec::with_capacity(1 << 20);
+    data.resize(40_000, 5u8);
+    let given = SharedBytes::from(data);
+    let mut list = SharedBytesList::new();
+    list.push(given.clone());
+    let piece = list.take_front(10).unwrap();
+    assert_eq!(piece.as_ptr(), given.as_ptr());
+}
