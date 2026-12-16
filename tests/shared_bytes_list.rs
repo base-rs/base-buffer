@@ -173,3 +173,13 @@ fn a_small_piece_of_an_adopted_vector_is_copied_when_taken() {
         "a view of the vector"
     );
 }
+
+#[test]
+fn a_piece_of_static_bytes_is_taken_without_a_copy() {
+    // Static bytes keep nothing alive, so any piece of them is shared.
+    static BYTES: [u8; 1024] = [9; 1024];
+    let mut list = SharedBytesList::new();
+    list.push(SharedBytes::from_static(&BYTES));
+    let piece = list.take_front(10).unwrap();
+    assert_eq!(piece.as_ptr(), BYTES.as_ptr());
+}
