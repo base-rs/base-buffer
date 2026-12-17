@@ -41,11 +41,11 @@ impl StreamBuffer {
     pub fn data_mut(&mut self) -> &mut [u8];
     pub fn advance(&mut self, n: usize);
     pub fn take_front(&mut self, n: usize) -> SharedBytes;
+    pub fn share_front(&mut self, n: usize) -> SharedBytes;
     pub fn len(&self) -> usize;
     pub fn is_empty(&self) -> bool;
     pub fn capacity(&self) -> usize;
     pub fn clear(&mut self);
-    pub fn appender(&mut self) -> StreamBufferAppender<'_>;
 
     pub fn lend(&mut self) -> StreamBufferLoan;
     pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan;
@@ -54,22 +54,10 @@ impl StreamBuffer {
 
 impl From<Vec<u8>> for StreamBuffer;
 
-// Adds data only: the data already in the buffer is neither changed nor consumed.
-impl StreamBufferAppender<'_> {
-    pub fn spare(&mut self) -> &mut [u8];
-    pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8];
-    pub fn filled(&mut self, n: usize);
-    pub async fn read_from<E>(&mut self, limit: usize, read: impl AsyncFnOnce(&mut [u8]) -> Result<usize, E>) -> Result<usize, E>;
-    pub fn try_read_from<E>(&mut self, limit: usize, read: impl FnOnce(&mut [u8]) -> Result<usize, E>) -> Result<usize, E>;
-    pub fn extend(&mut self, bytes: &[u8]);
-    pub fn adopt(&mut self, data: Vec<u8>);
-    pub fn lend(&mut self) -> StreamBufferLoan;
-    pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan;
-    pub fn restore(&mut self, loan: StreamBufferLoan, n: usize);
-    pub fn len(&self) -> usize;
-    pub fn is_empty(&self) -> bool;
-    pub fn read_size(&self) -> usize;
-    pub fn capacity(&self) -> usize;
+
+impl SharedBytes {
+    // Among its other methods.
+    pub fn try_join(&mut self, next: SharedBytes) -> Result<(), SharedBytes>;
 }
 ```
 
@@ -79,7 +67,8 @@ impl StreamBufferAppender<'_> {
 - **Taking.** `take_front(n)` returns up to `n` bytes from the front as `SharedBytes`. It shares a piece of at least a floor of 512 bytes and at least half of the storage's capacity, and copies any other piece into a heap block of its own length. Once data is shared, the buffer writes only after it.
 - **Room.** When the room after the data is short, the buffer reuses its storage if nothing else holds it: a heap block moves its data to the front only when the data is no longer than the room before it, so that moving it costs no more than the room it frees and data accumulated in pieces, as a frame assembled across reads, moves a bounded number of times, and otherwise grows with the data where it is; an adopted vector, which cannot grow, moves its data to its front when the room then fits; with a pool lease whose split views remain, it moves the data to the start of the lease's range when the room fits there; and otherwise it moves the data to new storage. Storage that must grow grows to at least twice its capacity, and to at least the read size, so data accumulated without a reservation moves a logarithmic number of times, and the emptying rule returns it to the read size. A buffer's first storage holds what its first use asks for, a read's room up to its limit, a reservation or a copy, as a vector's would, so a buffer created for a 1 KiB message allocates 1 KiB, which malloc serves from its per-thread cache, where the whole read size would not be. Growing a heap block in place that cannot be represented or allocated panics with the buffer whole; moving to new storage that cannot be allocated aborts, as a vector's allocation does.
 - **Emptying.** When the data empties, the buffer starts again at its storage's front once nothing else holds it, without an atomic operation for heap storage it alone holds or a pool lease from which nothing was split. Heap storage grown past twice the size it keeps, its read size or the room reserved, shrinks lazily: it is kept while it keeps being needed, and returned to that size once 16 emptyings in a row found no data reaching past twice that size since the previous one and the storage made no room meanwhile, or at once when it is larger than 4 MiB. A heap block is resized, and a vector, which is not, released; shared heap storage that shrinks is released, and its holders free it. Heap storage that must move because others hold it, as when a kept message took all of it, moves to storage as large as it was while it was needed, within the cap, so that a run of large messages kept one after another does not grow the storage again from the read size for each. `clear` drops the data and the room reserved, returns heap storage grown past twice the read size to the read size at once, since the owner is done with the data, and returns a pool slot to its pool: an owner that clears its buffer when it goes idle gives the memory back, while one that just stops reading keeps its storage, up to the 4 MiB cap, until the data next empties.
-- **Appending.** `appender()` borrows the buffer as a `StreamBufferAppender`, which offers only additions, reads into the spare room, `extend`, `adopt` and loans, with queries for feeding, and nothing that changes or consumes the data. An owner that has parsed or checked its data, as a decoder that checked text it will later offer as `&str` without checking again, hands its buffer out for feeding this way and relies on the data afterwards; it is safe code, a borrow of the buffer with fewer methods.
+- **Freezing.** `share_front(n)` takes up to `n` bytes from the front as `SharedBytes`, shared whatever their length, which `take_front` does only for a large piece: the buffer never writes them again while anything holds them, so an owner that checked data as it arrived, as a decoder checking text, takes what it checked this way, and nothing done with the buffer afterwards, by the owner or by whoever it hands the buffer to, can change it. `SharedBytes::try_join` joins pieces taken one after another back into one, without a copy, when the next follows the first in the same heap block, vector or `Arc<[u8]>`, and gives the next back otherwise. A frozen piece keeps its storage alive, so the buffer cannot start again at the storage's front until it is dropped, and writes after it meanwhile.
+- **Moving.** Making room may move the data to the front of its storage, to grown storage or to new storage. The buffer preserves the data's contents and order, never its address: a slice of the data is good until the buffer is next changed, and data that must stay where it is, unchanged, leaves the buffer as `SharedBytes`.
 - **Adopting.** `adopt(vec)` adds a vector's bytes after the data, taking the vector itself as the storage, without a copy, when the buffer has no data, and copying its bytes otherwise; `From<Vec<u8>>` builds a buffer that way. The vector is kept behind an `Arc`, and written as a heap block is: through the address taken from it when it was given, without a reference to its bytes, after the ranges it shared or lent, which hold the `Arc` too, and reclaimed with `Arc::get_mut`, which acquires every other holder's release. Its spare capacity is room for reads; room it cannot hold, after compacting its data to the front, moves the data to a heap block, since a vector's allocation is not a block's. Storage the buffer held before is released.
 
 ### Storage
@@ -201,17 +190,25 @@ Decided by the user on 2026-12-16, for 0.1.1: a heap block moves its data to the
 
 Decided by the user on 2026-12-17, after review: `clear` returns heap storage grown past twice the read size to the read size at once, since the owner is done with the current data, while lazy shrinking still applies as the data empties during use. An owner that clears when it goes idle gives the memory back; one that just stops reading keeps its storage, up to the 4 MiB cap.
 
-### An appender for feeding
+### An appender for feeding (superseded)
 
-Decided by the user on 2026-12-17, after a review found that a WebSocket decoder handing out its `&mut StreamBuffer` let safe code change text it had checked and would offer as `&str` without checking again: `StreamBuffer::appender` borrows the buffer as a `StreamBufferAppender<'a>`, which offers only additions, `spare_up_to` and `filled`, `read_from` and `try_read_from`, `extend`, `adopt`, and `lend` and `restore`, with read-only queries for feeding, its length, read size and capacity. Nothing that changes or consumes data, `data_mut`, `advance`, `take_front`, `clear` or the buffer itself, is reachable through it, which compile-fail doctests check. Every base-buffer protocol decoder exposes its input this way, so each is fed alike.
+Superseded on 2026-12-17 by [freezing checked data](#freezing-checked-data): the appender is removed before release. Decided by the user earlier on 2026-12-17, after a review found that a WebSocket decoder handing out its `&mut StreamBuffer` let safe code change text it had checked and would offer as `&str` without checking again: `StreamBuffer::appender` borrows the buffer as a `StreamBufferAppender<'a>`, which offers only additions, `spare_up_to` and `filled`, `read_from` and `try_read_from`, `extend`, `adopt`, and `lend` and `restore`, with read-only queries for feeding, its length, read size and capacity. Nothing that changes or consumes data, `data_mut`, `advance`, `take_front`, `clear` or the buffer itself, is reachable through it, which compile-fail doctests check. Every base-buffer protocol decoder exposes its input this way, so each is fed alike.
 
 ### Unwind safety
 
-Decided on 2026-12-17, after review found that `StreamBuffer`, `SharedBytes` and `SharedBytesList` had lost `UnwindSafe` and `RefUnwindSafe`, and with them the types holding them, such as the WebSocket decoder: the crate implements both for `StreamBuffer`, `StreamBufferLoan` and `SharedBytes`, and `SharedBytesList` regains them through them. They were lost only through types whose interior mutability the crate never reaches across a panic: a pool slot's bytes are cells so that slots can be written separately, and the pool changes a slot's ownership in single atomic operations; a foreign owner of shared bytes is never called after the bytes' address is taken, only dropped. The buffer checks what it is given before changing anything, leaves a block that cannot grow whole, and marks nothing filled when a reader's closure panics. A test checks the traits.
+Decided on 2026-12-17, after review found that base-http's types holding these buffers, such as the WebSocket decoder, lose `UnwindSafe` and `RefUnwindSafe` when they move to them: 0.1.0 never had the traits for `StreamBuffer`, `SharedBytes` or `SharedBytesList`, and 0.1.1 implements both for `StreamBuffer`, `StreamBufferLoan` and `SharedBytes`, so `SharedBytesList` has them through them. The automatic traits are missing only through types whose interior mutability the crate never reaches across a panic: a pool slot's bytes are cells so that slots can be written separately, and the pool changes a slot's ownership in single atomic operations; a foreign owner of shared bytes is never called after the bytes' address is taken, only dropped. The buffer checks what it is given before changing anything, leaves a block that cannot grow whole, and marks nothing filled when a reader's closure panics. A test checks the traits.
 
 ### Bounded retention for adopted vectors
 
 Fixed on 2026-12-17, after review: bytes a stream buffer shares from a vector it adopted as its storage are owned as adopted storage, distinct from a vector given as data, and count the vector's capacity as the storage they keep alive, so that a small piece of them taken from a list is copied rather than kept as a view, as for a heap block. A vector given as data, through `SharedBytes::from`, is still all data, and its pieces are shared whatever their size and its spare capacity, as a channel and an HTTP/2 writer rely on.
+
+### Freezing checked data
+
+Decided by the user on 2026-12-17, after a second review found that the appender did not suffice, since a WebSocket session reading a body into the decoder's input hands the body the whole buffer, and in place of the appender: a decoder that checks data as it arrives takes what it checked out of its buffer as `SharedBytes` in the same call, so that the check holds whatever is done with the buffer afterwards, and the guarantee rests on the buffer's rule that shared bytes are never written again rather than on what is reachable through a borrow. `StreamBufferAppender` and `StreamBuffer::appender` are removed before release, and a decoder hands out its input as `&mut StreamBuffer`.
+
+### Proposed: `share_front` and `SharedBytes::try_join`
+
+Proposed on 2026-12-17, for 0.1.1, to freeze checked data: should the buffer offer `share_front(n)`, which takes the front shared whatever its length, and `SharedBytes::try_join(next)`, which joins the next piece onto one it directly follows in the same storage, without a copy, giving it back otherwise? Recommended: yes, both public. A decoder is in another crate, so neither can be internal; `take_front` copies a piece under 512 bytes, which for text of a few bytes, checked and frozen per message, would cost an allocation each, and without joining, a message whose fragments are frozen one after another would need an assembly copy even where they lie next to each other. Joining is limited to owners whose identity can be checked, a heap block, a vector or an `Arc<[u8]>`; pool slots, static bytes and foreign owners never join, since storage that merely lies next to theirs cannot be told apart, and their pieces take the copy instead.
 
 ### Possible: completing a unit from an owned vector
 
@@ -231,7 +228,7 @@ base-scheduler's types are part of this crate's public interface: `with_pool` ta
 
 ## Release order
 
-The crate requires base-scheduler 0.6.8, for the lease split, published on crates.io, and its lockfile resolves against it. base-http depends on this crate, so this crate is released before base-http's body buffers. Version 0.1.1 adds lazy shrinking and adopting vectors, both additive, and is released before base-http's WebSocket decoder, which uses `adopt`.
+The crate requires base-scheduler 0.6.8, for the lease split, published on crates.io, and its lockfile resolves against it. base-http depends on this crate, so this crate is released before base-http's body buffers. Version 0.1.1 adds lazy shrinking, adopting vectors, `share_front`, `SharedBytes::try_join` and the unwind-safety traits, all additive, and is released before base-http's WebSocket decoder, which uses `adopt`, `share_front` and `try_join`.
 
 ## History
 

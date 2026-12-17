@@ -67,6 +67,12 @@ const KEPT_LIMIT: usize = 64 << 10;
 /// converted with `From`, becomes the storage itself when the buffer has no
 /// data, without a copy.
 ///
+/// Making room may move the data to the front of its storage or to new
+/// storage: what the buffer keeps is the data's contents and order, never its
+/// address, so a slice of [`data`](Self::data) is good only until the buffer
+/// is next changed, and data that must stay where it is, unchanged, leaves
+/// the buffer as [`SharedBytes`].
+///
 /// ```rust
 /// use base_buffer::StreamBuffer;
 ///
@@ -443,6 +449,31 @@ impl StreamBuffer {
         } else {
             SharedBytes::copy(&self.data()[..n])
         };
+        self.head += n;
+        if self.head == self.tail {
+            self.emptied();
+        }
+        piece
+    }
+
+    /// Take up to `n` bytes from the front of the data shared without a copy,
+    /// whatever their length, as [`take_front`](Self::take_front) shares a
+    /// large piece: the buffer never writes them again while anything holds
+    /// them, so they stay as they were when taken. An owner that checks data
+    /// as it arrives, as a decoder checking text, takes what it checked this
+    /// way, so that nothing done with the buffer afterwards can change it,
+    /// and joins pieces taken one after another with
+    /// [`SharedBytes::try_join`]. A piece keeps the whole storage alive while
+    /// it is held, so one kept long is better copied when it is small. Empty
+    /// when there is no data or `n` is 0.
+    #[inline]
+    pub fn share_front(&mut self, n: usize) -> SharedBytes {
+        self.offered = self.tail;
+        let n = n.min(self.len());
+        if n == 0 {
+            return SharedBytes::default();
+        }
+        let piece = self.share(n);
         self.head += n;
         if self.head == self.tail {
             self.emptied();
@@ -932,179 +963,6 @@ impl From<Vec<u8>> for StreamBuffer {
         let mut buffer = Self::new();
         buffer.adopt(data);
         buffer
-    }
-}
-
-impl StreamBuffer {
-    /// Borrow the buffer for adding data only, as an owner hands its buffer
-    /// out for feeding: the [`StreamBufferAppender`] reads into the spare room
-    /// and adds bytes after the data, but can neither change nor consume the
-    /// data already there.
-    #[inline]
-    pub fn appender(&mut self) -> StreamBufferAppender<'_> {
-        StreamBufferAppender { buffer: self }
-    }
-}
-
-/// A [`StreamBuffer`] borrowed for adding data only: reads fill its spare room
-/// and bytes are added after its data, but the data already there is neither
-/// changed nor consumed, so an owner that has parsed or checked it can hand
-/// the buffer out for feeding and rely on it afterwards. A protocol decoder
-/// keeping its input in a stream buffer exposes it this way, so that every
-/// such decoder is fed alike, with each copy explicit in the method called.
-///
-/// It offers only additions, [`spare_up_to`](Self::spare_up_to) and
-/// [`filled`](Self::filled), [`read_from`](Self::read_from),
-/// [`try_read_from`](Self::try_read_from), [`extend`](Self::extend),
-/// [`adopt`](Self::adopt), and [`lend`](Self::lend) and
-/// [`restore`](Self::restore), with queries that help feeding. Nothing that
-/// changes or consumes data is reachable through it:
-///
-/// ```compile_fail
-/// let mut buffer = base_buffer::StreamBuffer::new();
-/// buffer.appender().data_mut();
-/// ```
-///
-/// ```compile_fail
-/// let mut buffer = base_buffer::StreamBuffer::new();
-/// buffer.appender().advance(1);
-/// ```
-///
-/// ```rust
-/// use base_buffer::StreamBuffer;
-///
-/// let mut buffer = StreamBuffer::new();
-/// buffer.extend(b"parsed");
-/// let mut appender = buffer.appender();
-/// appender.extend(b" and more");
-/// appender.adopt(b" given".to_vec());
-/// assert_eq!(buffer.data(), b"parsed and more given");
-/// ```
-pub struct StreamBufferAppender<'a> {
-    buffer: &'a mut StreamBuffer,
-}
-
-impl StreamBufferAppender<'_> {
-    /// The spare room after the data, as [`StreamBuffer::spare`] offers it.
-    #[inline]
-    pub fn spare(&mut self) -> &mut [u8] {
-        self.buffer.spare()
-    }
-
-    /// The spare room after the data, at most `limit` bytes, as
-    /// [`StreamBuffer::spare_up_to`] offers it.
-    #[inline]
-    pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8] {
-        self.buffer.spare_up_to(limit)
-    }
-
-    /// Mark bytes of the spare room last offered as data, as
-    /// [`StreamBuffer::filled`] does.
-    ///
-    /// # Panics
-    ///
-    /// When `n` is longer than the room offered.
-    #[inline]
-    pub fn filled(&mut self, n: usize) {
-        self.buffer.filled(n);
-    }
-
-    /// Fill spare room with one read, as [`StreamBuffer::read_from`] does.
-    ///
-    /// # Panics
-    ///
-    /// When `read` returns more than the room it was given.
-    pub async fn read_from<E>(
-        &mut self,
-        limit: usize,
-        read: impl AsyncFnOnce(&mut [u8]) -> Result<usize, E>,
-    ) -> Result<usize, E> {
-        self.buffer.read_from(limit, read).await
-    }
-
-    /// Fill spare room with one read that does not wait, as
-    /// [`StreamBuffer::try_read_from`] does.
-    ///
-    /// # Panics
-    ///
-    /// When `read` returns more than the room it was given.
-    pub fn try_read_from<E>(
-        &mut self,
-        limit: usize,
-        read: impl FnOnce(&mut [u8]) -> Result<usize, E>,
-    ) -> Result<usize, E> {
-        self.buffer.try_read_from(limit, read)
-    }
-
-    /// Copy `bytes` after the data, as [`StreamBuffer::extend`] does.
-    #[inline]
-    pub fn extend(&mut self, bytes: &[u8]) {
-        self.buffer.extend(bytes);
-    }
-
-    /// Add a vector's bytes after the data, taking the vector as the storage
-    /// when there is no data, as [`StreamBuffer::adopt`] does.
-    #[inline]
-    pub fn adopt(&mut self, data: Vec<u8>) {
-        self.buffer.adopt(data);
-    }
-
-    /// Lend the spare room for a completion-based read, as
-    /// [`StreamBuffer::lend`] does.
-    #[inline]
-    pub fn lend(&mut self) -> StreamBufferLoan {
-        self.buffer.lend()
-    }
-
-    /// Lend at most `limit` bytes of spare room, as
-    /// [`StreamBuffer::lend_up_to`] does.
-    #[inline]
-    pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan {
-        self.buffer.lend_up_to(limit)
-    }
-
-    /// Add the bytes a read filled in a loan after the data, as
-    /// [`StreamBuffer::restore`] does.
-    ///
-    /// # Panics
-    ///
-    /// When `n` is longer than the loan.
-    #[inline]
-    pub fn restore(&mut self, loan: StreamBufferLoan, n: usize) {
-        self.buffer.restore(loan, n);
-    }
-
-    /// The length of the data.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.buffer.len()
-    }
-
-    /// Whether there is no data.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.buffer.is_empty()
-    }
-
-    /// How much room a read is offered, unless more is reserved.
-    #[inline]
-    pub fn read_size(&self) -> usize {
-        self.buffer.read_size()
-    }
-
-    /// The size of the storage, data and room together.
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.buffer.capacity()
-    }
-}
-
-impl fmt::Debug for StreamBufferAppender<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("StreamBufferAppender")
-            .field("buffer", &self.buffer)
-            .finish()
     }
 }
 

@@ -969,37 +969,68 @@ fn clearing_returns_grown_storage_at_once() {
 }
 
 #[test]
-fn an_appender_adds_without_changing_the_data() {
+fn shared_pieces_stay_as_they_were_and_join() {
     let mut buffer = StreamBuffer::with_read_size(R);
-    read(&mut buffer, b"kept");
-    let mut appender = buffer.appender();
-    assert_eq!((appender.len(), appender.is_empty()), (4, false));
-    assert_eq!(appender.read_size(), R);
-    assert!(appender.capacity() >= 4);
-    let spare = appender.spare_up_to(2);
-    spare.copy_from_slice(b", ");
-    appender.filled(2);
-    let n = appender.spare().len();
-    assert!(n > 0);
-    appender
-        .try_read_from(3, |spare: &mut [u8]| {
-            spare.copy_from_slice(b"one");
-            Ok::<_, ()>(3)
-        })
-        .unwrap();
-    futures_lite::future::block_on(appender.read_from(4, async |spare: &mut [u8]| {
-        spare[..4].copy_from_slice(b" two");
-        Ok::<_, ()>(4)
-    }))
-    .unwrap();
-    appender.extend(b" three");
-    appender.adopt(b" four".to_vec());
-    let loan = appender.lend_up_to(5);
-    let (n, loan) = owned_read(loan, b" five");
-    appender.restore(loan, n);
-    let loan = appender.lend();
-    appender.restore(loan, 0);
-    assert!(format!("{appender:?}").starts_with("StreamBufferAppender"));
-    // The data is unchanged, wherever growing the storage moved it.
-    assert_eq!(buffer.data(), b"kept, one two three four five");
+    read(&mut buffer, b"checked, then more");
+    // Small as it is, the piece is shared, not copied.
+    let address = buffer.data().as_ptr();
+    let mut text = buffer.share_front(7);
+    assert_eq!(text.as_ptr(), address);
+    assert_eq!(buffer.share_front(0), b"");
+    // Nothing the buffer does afterwards changes it.
+    buffer.data_mut().fill(b'x');
+    let next = buffer.share_front(2);
+    buffer.clear();
+    read(&mut buffer, &[b'y'; R * 4]);
+    buffer.clear();
+    assert_eq!(text, b"checked");
+    // The next piece follows it in the same block, and joins it.
+    assert!(text.try_join(next).is_ok());
+    assert_eq!(text, b"checkedxx");
+    // Pieces of other storage do not, and come back unchanged.
+    let other = SharedBytes::from(b"zz".to_vec());
+    assert_eq!(text.try_join(other).unwrap_err(), b"zz");
+    // Nor do pieces of the same storage that are not next to each other.
+    read(&mut buffer, b"abcdef");
+    let mut first = buffer.share_front(2);
+    buffer.advance(1);
+    let third = buffer.share_front(3);
+    assert_eq!(first.try_join(third).unwrap_err(), b"def");
+    // Everything empties the buffer, which reclaims its storage once the
+    // pieces are dropped.
+    drop((text, first));
+    assert!(buffer.is_empty());
+    assert_eq!(buffer.share_front(4), b"");
+}
+
+#[test]
+fn pieces_of_a_vector_or_slice_join_and_others_do_not() {
+    let mut buffer = StreamBuffer::from(b"adopted vector".to_vec());
+    let mut adopted = buffer.share_front(7);
+    assert!(adopted.try_join(buffer.share_front(7)).is_ok());
+    assert_eq!(adopted, b"adopted vector");
+    let given = SharedBytes::from(b"given vector".to_vec());
+    let mut front = given.range(..6);
+    assert!(front.try_join(given.range(6..)).is_ok());
+    assert_eq!(front, given);
+    let slice = SharedBytes::from(std::sync::Arc::<[u8]>::from(&b"a slice"[..]));
+    let mut front = slice.range(..2);
+    assert!(front.try_join(slice.range(2..)).is_ok());
+    assert_eq!(front, b"a slice");
+    // Empty bytes join anything, either way.
+    let mut empty = SharedBytes::default();
+    assert!(empty.try_join(given.clone()).is_ok());
+    assert_eq!(empty, given);
+    assert!(empty.try_join(SharedBytes::default()).is_ok());
+    // Static bytes, even next to each other, do not.
+    static BYTES: [u8; 4] = *b"stat";
+    let mut front = SharedBytes::from_static(&BYTES[..2]);
+    assert!(
+        front
+            .try_join(SharedBytes::from_static(&BYTES[2..]))
+            .is_err()
+    );
+    // Nor do pieces of different owners of the same kind.
+    let mut vector = SharedBytes::from(b"one".to_vec());
+    assert!(vector.try_join(SharedBytes::from(b"two".to_vec())).is_err());
 }

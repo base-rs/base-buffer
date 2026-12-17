@@ -184,6 +184,12 @@ impl Block {
         self.header().count.load(Ordering::Acquire) == 1
     }
 
+    /// Whether `other` is a handle to the same block.
+    #[inline]
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        self.header == other.header
+    }
+
     /// Another handle to the same block.
     #[inline]
     pub(crate) fn share(&self) -> Self {
