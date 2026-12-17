@@ -150,6 +150,22 @@ impl SharedBytes {
         }
     }
 
+    /// A copy of `bytes` in a heap block of its own, one allocation, as
+    /// [`StreamBuffer::take_front`](crate::StreamBuffer::take_front) copies a
+    /// small piece: for a small piece of larger storage that is kept long, so
+    /// that it does not keep the storage alive.
+    ///
+    /// ```rust
+    /// use base_buffer::SharedBytes;
+    ///
+    /// let copy = SharedBytes::copy_from_slice(b"kept");
+    /// assert_eq!(copy, b"kept");
+    /// ```
+    #[inline]
+    pub fn copy_from_slice(bytes: &[u8]) -> Self {
+        Self::copy(bytes)
+    }
+
     // A copy of `bytes` in a heap block of its own, built where the caller
     // keeps it rather than moved there.
     #[inline]
