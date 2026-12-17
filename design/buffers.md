@@ -230,7 +230,7 @@ base-scheduler's types are part of this crate's public interface: `with_pool` ta
 
 ## Release order
 
-The crate requires base-scheduler 0.6.8, for the lease split, published on crates.io, and its lockfile resolves against it. base-http depends on this crate, so this crate is released before base-http's body buffers. Version 0.1.1 adds lazy shrinking, adopting vectors, `share_front`, `room`, `SharedBytes::try_join`, `SharedBytes::copy_from_slice` and the unwind-safety traits, all additive, and is released before base-http's WebSocket decoder, which uses `adopt`, `share_front`, `room`, `try_join` and `copy_from_slice`.
+The crate requires base-scheduler 0.6.8, for the lease split, published on crates.io, and its lockfile resolves against it. base-http depends on this crate, so this crate is released before base-http's body buffers. The next release, planned as 0.1.1, is 0.2, decided by the user on 2026-12-17, as it moves to base-scheduler 0.7 in the coordinated naming round. It adds lazy shrinking, adopting vectors, `share_front`, `room`, `SharedBytes::try_join`, `SharedBytes::copy_from_slice` and the unwind-safety traits, and removes nothing released, and is released before base-http's WebSocket decoder, which uses `adopt`, `share_front`, `room`, `try_join` and `copy_from_slice`.
 
 ## History
 
