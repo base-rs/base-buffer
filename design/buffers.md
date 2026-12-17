@@ -45,6 +45,7 @@ impl StreamBuffer {
     pub fn len(&self) -> usize;
     pub fn is_empty(&self) -> bool;
     pub fn capacity(&self) -> usize;
+    pub fn room(&self) -> usize;
     pub fn clear(&mut self);
 
     pub fn lend(&mut self) -> StreamBufferLoan;
@@ -207,9 +208,9 @@ Fixed on 2026-12-17, after review: bytes a stream buffer shares from a vector it
 
 Decided by the user on 2026-12-17, after a second review found that the appender did not suffice, since a WebSocket session reading a body into the decoder's input hands the body the whole buffer, and in place of the appender: a decoder that checks data as it arrives takes what it checked out of its buffer as `SharedBytes` in the same call, so that the check holds whatever is done with the buffer afterwards, and the guarantee rests on the buffer's rule that shared bytes are never written again rather than on what is reachable through a borrow. `StreamBufferAppender` and `StreamBuffer::appender` are removed before release, and a decoder hands out its input as `&mut StreamBuffer`.
 
-### Proposed: `share_front`, `SharedBytes::try_join` and `SharedBytes::copy_from_slice`
+### Proposed: `share_front`, `room`, `SharedBytes::try_join` and `SharedBytes::copy_from_slice`
 
-Proposed on 2026-12-17, for 0.1.1, to freeze checked data: should the buffer offer `share_front(n)`, which takes the front shared whatever its length, and `SharedBytes::try_join(next)`, which joins the next piece onto one it directly follows in the same storage, without a copy, giving it back otherwise, and `SharedBytes::copy_from_slice(bytes)`, which copies into a heap block of its own in one allocation, as `take_front` copies a small piece? Recommended: yes, all three public. A decoder is in another crate, so neither can be internal; `take_front` copies a piece under 512 bytes, which for text of a few bytes, checked and frozen per message, would cost an allocation each, and without joining, a message whose fragments are frozen one after another would need an assembly copy even where they lie next to each other. Joining is limited to owners whose identity can be checked, a heap block, a vector or an `Arc<[u8]>`; pool slots, static bytes and foreign owners never join, since storage that merely lies next to theirs cannot be told apart, and their pieces take the copy instead. A decoder keeping a small frozen piece long copies it, so that it does not keep the storage alive, and without `copy_from_slice` could copy only through `From<Vec<u8>>` or `From<Box<[u8]>>`, two allocations rather than one.
+Proposed on 2026-12-17, for 0.1.1, to freeze checked data: should the buffer offer `share_front(n)`, which takes the front shared whatever its length, and `SharedBytes::try_join(next)`, which joins the next piece onto one it directly follows in the same storage, without a copy, giving it back otherwise, `room()`, the room after the data that reads can fill without the data moving, and `SharedBytes::copy_from_slice(bytes)`, which copies into a heap block of its own in one allocation, as `take_front` copies a small piece? Recommended: yes, all four public. A decoder is in another crate, so neither can be internal; `take_front` copies a piece under 512 bytes, which for text of a few bytes, checked and frozen per message, would cost an allocation each, and without joining, a message whose fragments are frozen one after another would need an assembly copy even where they lie next to each other. Joining is limited to owners whose identity can be checked, a heap block, a vector or an `Arc<[u8]>`; pool slots, static bytes and foreign owners never join, since storage that merely lies next to theirs cannot be told apart, and their pieces take the copy instead. A frozen piece keeps the storage from being reused in place, so a read needing more room than follows the data moves the data to new storage, an allocation, after which the next piece cannot join; asking `room` first, the owner copies what it froze instead, without an allocation, and leaves the storage to be reused. A decoder keeping a small frozen piece long copies it, so that it does not keep the storage alive, and without `copy_from_slice` could copy only through `From<Vec<u8>>` or `From<Box<[u8]>>`, two allocations rather than one.
 
 ### Possible: completing a unit from an owned vector
 
@@ -229,7 +230,7 @@ base-scheduler's types are part of this crate's public interface: `with_pool` ta
 
 ## Release order
 
-The crate requires base-scheduler 0.6.8, for the lease split, published on crates.io, and its lockfile resolves against it. base-http depends on this crate, so this crate is released before base-http's body buffers. Version 0.1.1 adds lazy shrinking, adopting vectors, `share_front`, `SharedBytes::try_join`, `SharedBytes::copy_from_slice` and the unwind-safety traits, all additive, and is released before base-http's WebSocket decoder, which uses `adopt`, `share_front`, `try_join` and `copy_from_slice`.
+The crate requires base-scheduler 0.6.8, for the lease split, published on crates.io, and its lockfile resolves against it. base-http depends on this crate, so this crate is released before base-http's body buffers. Version 0.1.1 adds lazy shrinking, adopting vectors, `share_front`, `room`, `SharedBytes::try_join`, `SharedBytes::copy_from_slice` and the unwind-safety traits, all additive, and is released before base-http's WebSocket decoder, which uses `adopt`, `share_front`, `room`, `try_join` and `copy_from_slice`.
 
 ## History
 

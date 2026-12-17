@@ -972,6 +972,8 @@ fn clearing_returns_grown_storage_at_once() {
 fn shared_pieces_stay_as_they_were_and_join() {
     let mut buffer = StreamBuffer::with_read_size(R);
     read(&mut buffer, b"checked, then more");
+    let room = buffer.room();
+    assert_eq!(room, buffer.capacity() - buffer.len());
     // Small as it is, the piece is shared, not copied.
     let address = buffer.data().as_ptr();
     let mut text = buffer.share_front(7);
@@ -980,6 +982,7 @@ fn shared_pieces_stay_as_they_were_and_join() {
     // Nothing the buffer does afterwards changes it.
     buffer.data_mut().fill(b'x');
     let next = buffer.share_front(2);
+    assert_eq!(buffer.room(), room);
     buffer.clear();
     read(&mut buffer, &[b'y'; R * 4]);
     buffer.clear();

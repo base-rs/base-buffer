@@ -217,6 +217,16 @@ impl StreamBuffer {
         self.tail == self.head
     }
 
+    /// The room after the data that reads can fill without the data moving:
+    /// an owner holding pieces it shared with
+    /// [`share_front`](Self::share_front), which keep the storage from being
+    /// reused in place, asks it before a read that would otherwise move the
+    /// data to new storage. 0 while a loan holds the room.
+    #[inline]
+    pub fn room(&self) -> usize {
+        self.end - self.tail
+    }
+
     /// The size of the storage, data and room together, 0 before the first
     /// use.
     #[inline]
@@ -287,7 +297,7 @@ impl StreamBuffer {
     /// or a body's length gives it as the limit. Empty when `limit` is 0.
     #[inline]
     pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8] {
-        let size = self.room(limit);
+        let size = self.offer(limit);
         if self.end - self.tail < size {
             self.make_room(size);
         }
@@ -550,7 +560,7 @@ impl StreamBuffer {
     /// restored; until then, writing moves its data to other storage. An
     /// empty loan holds no storage.
     pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan {
-        let size = self.room(limit);
+        let size = self.offer(limit);
         if size == 0 {
             return StreamBufferLoan {
                 owner: None,
@@ -634,7 +644,7 @@ impl StreamBuffer {
 
     // The room a read is offered, at most `limit`.
     #[inline]
-    fn room(&self, limit: usize) -> usize {
+    fn offer(&self, limit: usize) -> usize {
         self.read_size.max(self.reserved).min(limit)
     }
 
