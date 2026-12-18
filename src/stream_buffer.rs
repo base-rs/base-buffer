@@ -217,16 +217,6 @@ impl StreamBuffer {
         self.tail == self.head
     }
 
-    /// The room after the data that reads can fill without the data moving:
-    /// an owner holding pieces it shared with
-    /// [`share_front`](Self::share_front), which keep the storage from being
-    /// reused in place, asks it before a read that would otherwise move the
-    /// data to new storage. 0 while a loan holds the room.
-    #[inline]
-    pub fn room(&self) -> usize {
-        self.end - self.tail
-    }
-
     /// The size of the storage, data and room together, 0 before the first
     /// use.
     #[inline]
@@ -459,31 +449,6 @@ impl StreamBuffer {
         } else {
             SharedBytes::copy(&self.data()[..n])
         };
-        self.head += n;
-        if self.head == self.tail {
-            self.emptied();
-        }
-        piece
-    }
-
-    /// Take up to `n` bytes from the front of the data shared without a copy,
-    /// whatever their length, as [`take_front`](Self::take_front) shares a
-    /// large piece: the buffer never writes them again while anything holds
-    /// them, so they stay as they were when taken. An owner that checks data
-    /// as it arrives, as a decoder checking text, takes what it checked this
-    /// way, so that nothing done with the buffer afterwards can change it,
-    /// and joins pieces taken one after another with
-    /// [`SharedBytes::try_join`]. A piece keeps the whole storage alive while
-    /// it is held, so one kept long is better copied when it is small. Empty
-    /// when there is no data or `n` is 0.
-    #[inline]
-    pub fn share_front(&mut self, n: usize) -> SharedBytes {
-        self.offered = self.tail;
-        let n = n.min(self.len());
-        if n == 0 {
-            return SharedBytes::default();
-        }
-        let piece = self.share(n);
         self.head += n;
         if self.head == self.tail {
             self.emptied();

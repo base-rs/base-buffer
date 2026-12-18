@@ -207,11 +207,3 @@ fn the_buffers_are_unwind_safe() {
     both::<base_buffer::StreamBuffer>();
     both::<base_buffer::StreamBufferLoan>();
 }
-
-#[test]
-fn a_copy_from_a_slice_holds_its_own_bytes() {
-    let bytes = [5u8; 40];
-    let copy = base_buffer::SharedBytes::copy_from_slice(&bytes[..10]);
-    assert_eq!(copy, [5; 10]);
-    assert_ne!(copy.as_ptr(), bytes.as_ptr());
-}

@@ -150,22 +150,6 @@ impl SharedBytes {
         }
     }
 
-    /// A copy of `bytes` in a heap block of its own, one allocation, as
-    /// [`StreamBuffer::take_front`](crate::StreamBuffer::take_front) copies a
-    /// small piece: for a small piece of larger storage that is kept long, so
-    /// that it does not keep the storage alive.
-    ///
-    /// ```rust
-    /// use base_buffer::SharedBytes;
-    ///
-    /// let copy = SharedBytes::copy_from_slice(b"kept");
-    /// assert_eq!(copy, b"kept");
-    /// ```
-    #[inline]
-    pub fn copy_from_slice(bytes: &[u8]) -> Self {
-        Self::copy(bytes)
-    }
-
     // A copy of `bytes` in a heap block of its own, built where the caller
     // keeps it rather than moved there.
     #[inline]
@@ -247,51 +231,6 @@ impl SharedBytes {
         self.advance(n);
         front.length = n;
         front
-    }
-
-    /// Extend these bytes with `next` without a copy when `next` follows them
-    /// directly in the same storage, as pieces taken one after another from a
-    /// [`StreamBuffer`](crate::StreamBuffer) with
-    /// [`share_front`](crate::StreamBuffer::share_front) do, and give `next`
-    /// back otherwise, unchanged. Pieces of one heap block, vector or
-    /// `Arc<[u8]>` join; static bytes, pool slots and other owners, whose
-    /// storage cannot be told apart from storage that merely lies next to
-    /// it, do not. Empty bytes join anything.
-    ///
-    /// ```rust
-    /// use base_buffer::StreamBuffer;
-    ///
-    /// let mut buffer = StreamBuffer::new();
-    /// buffer.extend(b"hello, world");
-    /// let mut text = buffer.share_front(5);
-    /// let rest = buffer.share_front(7);
-    /// assert!(text.try_join(rest).is_ok());
-    /// assert_eq!(text, b"hello, world");
-    /// ```
-    pub fn try_join(&mut self, next: Self) -> Result<(), Self> {
-        if next.length == 0 {
-            return Ok(());
-        }
-        if self.length == 0 {
-            *self = next;
-            return Ok(());
-        }
-        let same = match (&self.owner, &next.owner) {
-            (Owner::Block(this), Owner::Block(that)) => this.is(that),
-            (Owner::Vec(this), Owner::Vec(that)) | (Owner::Adopted(this), Owner::Adopted(that)) => {
-                Arc::ptr_eq(this, that)
-            }
-            (Owner::Slice(this), Owner::Slice(that)) => Arc::ptr_eq(this, that),
-            _ => false,
-        };
-        // Both ranges lie within the one allocation the owner keeps alive, so
-        // their union does too, and holds only bytes both left unchanged.
-        if same && self.address.0.as_ptr().wrapping_add(self.length) == next.address.0.as_ptr() {
-            self.length += next.length;
-            Ok(())
-        } else {
-            Err(next)
-        }
     }
 
     /// A range of the bytes, sharing the owner.
