@@ -982,8 +982,9 @@ fn a_buffer_over_a_loan_commits_in_place() {
         assert_eq!(lent.capacity(), R);
         assert_eq!(lent.read_size(), R);
         read(&mut lent, b", more");
-        let (loan, n) = lent.into_loan().unwrap();
+        let (loan, n) = lent.take_loan().unwrap();
         assert_eq!(n, 6);
+        assert!(lent.is_empty() && lent.capacity() == 0);
         input.restore(loan, n);
         assert_eq!(input.data(), b"checked, more");
         assert_eq!(input.data().as_ptr(), address);
@@ -1004,29 +1005,29 @@ fn nothing_done_with_a_buffer_over_a_loan_reaches_the_lender() {
     // Compacted within the loan, to the room's front.
     read(&mut lent, &[b'y'; R - 4]);
     assert_eq!(lent.len(), R);
-    assert!(lent.into_loan().is_ok());
+    assert!(lent.take_loan().is_some());
     // Consumed at its front, it holds its data elsewhere than the loan's
     // start, and is given back as it is.
     let mut lent = StreamBuffer::from(input.lend());
     read(&mut lent, b"abc");
     lent.advance(1);
-    let lent = lent.into_loan().unwrap_err();
+    assert!(lent.take_loan().is_none());
     assert_eq!(lent.data(), b"bc");
     // Growing past the loan moves only its own data.
     let mut lent = StreamBuffer::from(input.lend());
     read(&mut lent, &[b'z'; R * 3]);
     assert!(lent.capacity() >= R * 3);
-    let lent = lent.into_loan().unwrap_err();
+    assert!(lent.take_loan().is_none());
     assert_eq!(lent.data(), [b'z'; R * 3]);
     // Cleared, adopting, or dropped, it commits nothing.
     let mut lent = StreamBuffer::from(input.lend());
     read(&mut lent, b"gone");
     lent.clear();
-    let (loan, n) = lent.into_loan().unwrap();
+    let (loan, n) = lent.take_loan().unwrap();
     input.restore(loan, n);
     let mut lent = StreamBuffer::from(input.lend());
     lent.adopt(b"adopted".to_vec());
-    assert!(lent.into_loan().is_err());
+    assert!(lent.take_loan().is_none());
     let mut lent = StreamBuffer::from(input.lend());
     read(&mut lent, b"dropped");
     drop(lent);
@@ -1049,12 +1050,13 @@ fn pieces_of_a_loan_are_copied_and_it_is_not_lent_on() {
     let (n, inner) = owned_read(inner, b"read");
     lent.restore(inner, n);
     assert_eq!(lent.data(), b"keptread");
-    assert!(lent.into_loan().is_err());
+    assert!(lent.take_loan().is_none());
     // An empty loan builds a buffer of its own.
     let mut empty = StreamBuffer::from(input.lend_up_to(0));
     assert_eq!(empty.capacity(), 0);
     read(&mut empty, b"own");
-    assert_eq!(empty.into_loan().unwrap_err().data(), b"own");
+    assert!(empty.take_loan().is_none());
+    assert_eq!(empty.data(), b"own");
     assert!(input.is_empty());
 }
 

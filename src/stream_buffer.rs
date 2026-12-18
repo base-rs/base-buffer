@@ -949,7 +949,7 @@ impl From<StreamBufferLoan> for StreamBuffer {
     /// never the lender's data, whatever it does with the buffer. Room it
     /// needs beyond the loan moves its own data to storage of its own,
     /// leaving the loan, and a piece taken from it is copied. Its owner gives
-    /// it back with [`into_loan`](StreamBuffer::into_loan) and
+    /// it back with [`take_loan`](StreamBuffer::take_loan) and
     /// [`restore`](StreamBuffer::restore), committing what was read in
     /// place; a buffer dropped or leaked instead commits nothing.
     ///
@@ -964,7 +964,7 @@ impl From<StreamBufferLoan> for StreamBuffer {
     /// read.data_mut().fill(b'x');
     /// read.clear();
     /// read.extend(b", more");
-    /// let (loan, n) = read.into_loan().unwrap();
+    /// let (loan, n) = read.take_loan().unwrap();
     /// input.restore(loan, n);
     /// assert_eq!(input.data(), b"checked, more");
     /// ```
@@ -991,21 +991,22 @@ impl From<StreamBufferLoan> for StreamBuffer {
 }
 
 impl StreamBuffer {
-    /// The loan a buffer was built over, given back, with the length of the
+    /// Take the loan a buffer was built over back, with the length of the
     /// data it holds from the loan's start, for the lender to
-    /// [`restore`](Self::restore); the buffer itself when it no longer holds
-    /// its data there, having moved it to storage of its own, consumed some
-    /// of its front, or been built otherwise, for the lender to copy its data
-    /// instead.
-    pub fn into_loan(mut self) -> Result<(StreamBufferLoan, usize), Self> {
+    /// [`restore`](Self::restore), leaving the buffer empty; `None`, leaving
+    /// the buffer as it is, when it no longer holds its data there, having
+    /// moved it to storage of its own or consumed some of its front, or was
+    /// built otherwise, for the lender to copy its data instead.
+    pub fn take_loan(&mut self) -> Option<(StreamBufferLoan, usize)> {
         if self.head != 0 || !matches!(self.storage, Storage::Loan(_)) {
-            return Err(self);
+            return None;
         }
         let length = self.tail;
         let Storage::Loan(loan) = std::mem::replace(&mut self.storage, Storage::None) else {
             unreachable!("a loan")
         };
-        Ok((loan, length))
+        self.release();
+        Some((loan, length))
     }
 }
 
