@@ -967,3 +967,108 @@ fn clearing_returns_grown_storage_at_once() {
     buffer.clear();
     assert_eq!(buffer.capacity(), capacity);
 }
+
+#[test]
+fn a_buffer_over_a_loan_commits_in_place() {
+    for pooled in [false, true] {
+        let mut input = StreamBuffer::with_read_size(R);
+        if pooled {
+            input = input.with_pool(pool(1));
+        }
+        read(&mut input, b"checked");
+        // Lending makes room first, which may move the data.
+        let mut lent = StreamBuffer::from(input.lend());
+        let address = input.data().as_ptr();
+        assert_eq!(lent.capacity(), R);
+        assert_eq!(lent.read_size(), R);
+        read(&mut lent, b", more");
+        let (loan, n) = lent.into_loan().unwrap();
+        assert_eq!(n, 6);
+        input.restore(loan, n);
+        assert_eq!(input.data(), b"checked, more");
+        assert_eq!(input.data().as_ptr(), address);
+        // The input writes after it again.
+        read(&mut input, b"!");
+        assert_eq!(input.data(), b"checked, more!");
+    }
+}
+
+#[test]
+fn nothing_done_with_a_buffer_over_a_loan_reaches_the_lender() {
+    let mut input = StreamBuffer::with_read_size(R);
+    read(&mut input, b"checked");
+    let mut lent = StreamBuffer::from(input.lend());
+    read(&mut lent, b"abcdef");
+    lent.data_mut().fill(b'x');
+    lent.advance(2);
+    // Compacted within the loan, to the room's front.
+    read(&mut lent, &[b'y'; R - 4]);
+    assert_eq!(lent.len(), R);
+    assert!(lent.into_loan().is_ok());
+    // Consumed at its front, it holds its data elsewhere than the loan's
+    // start, and is given back as it is.
+    let mut lent = StreamBuffer::from(input.lend());
+    read(&mut lent, b"abc");
+    lent.advance(1);
+    let lent = lent.into_loan().unwrap_err();
+    assert_eq!(lent.data(), b"bc");
+    // Growing past the loan moves only its own data.
+    let mut lent = StreamBuffer::from(input.lend());
+    read(&mut lent, &[b'z'; R * 3]);
+    assert!(lent.capacity() >= R * 3);
+    let lent = lent.into_loan().unwrap_err();
+    assert_eq!(lent.data(), [b'z'; R * 3]);
+    // Cleared, adopting, or dropped, it commits nothing.
+    let mut lent = StreamBuffer::from(input.lend());
+    read(&mut lent, b"gone");
+    lent.clear();
+    let (loan, n) = lent.into_loan().unwrap();
+    input.restore(loan, n);
+    let mut lent = StreamBuffer::from(input.lend());
+    lent.adopt(b"adopted".to_vec());
+    assert!(lent.into_loan().is_err());
+    let mut lent = StreamBuffer::from(input.lend());
+    read(&mut lent, b"dropped");
+    drop(lent);
+    assert_eq!(input.data(), b"checked");
+    read(&mut input, b"!");
+    assert_eq!(input.data(), b"checked!");
+}
+
+#[test]
+fn pieces_of_a_loan_are_copied_and_it_is_not_lent_on() {
+    let mut input = StreamBuffer::with_read_size(R);
+    let mut lent = StreamBuffer::from(input.lend());
+    read(&mut lent, &[7; R]);
+    let piece = lent.take_front(R);
+    assert!(!shares(&lent, &piece));
+    assert_eq!(piece, [7; R]);
+    // Lending on moves the data to storage of its own.
+    read(&mut lent, b"kept");
+    let inner = lent.lend_up_to(8);
+    let (n, inner) = owned_read(inner, b"read");
+    lent.restore(inner, n);
+    assert_eq!(lent.data(), b"keptread");
+    assert!(lent.into_loan().is_err());
+    // An empty loan builds a buffer of its own.
+    let mut empty = StreamBuffer::from(input.lend_up_to(0));
+    assert_eq!(empty.capacity(), 0);
+    read(&mut empty, b"own");
+    assert_eq!(empty.into_loan().unwrap_err().data(), b"own");
+    assert!(input.is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "leaks the loan's storage, as a leaked read does")]
+fn a_leaked_buffer_over_a_loan_commits_nothing() {
+    let mut input = StreamBuffer::with_read_size(R);
+    read(&mut input, b"checked");
+    let mut lent = StreamBuffer::from(input.lend());
+    read(&mut lent, b"never");
+    std::mem::forget(lent);
+    assert_eq!(input.data(), b"checked");
+    // The input moves to new storage to write again, leaving the room.
+    read(&mut input, &[b'!'; R]);
+    assert_eq!(&input.data()[..7], b"checked");
+    assert_eq!(input.len(), 7 + R);
+}

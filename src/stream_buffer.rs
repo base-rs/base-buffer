@@ -135,6 +135,10 @@ enum Storage {
     // lent, which hold the `Arc` too. Its length is the data it was given
     // with, and nothing reads the vector's own length after that.
     Vector(Arc<Vec<u8>>),
+    // Another buffer's spare room, lent: only the loan reaches it, so the
+    // buffer writes all of it, and none of the lender's data before it.
+    // Pieces of it are copied rather than shared, and it is never lent on.
+    Loan(StreamBufferLoan),
 }
 
 impl Default for StreamBuffer {
@@ -226,6 +230,7 @@ impl StreamBuffer {
             Storage::Block(block) => block.capacity(),
             Storage::Lease(_, size) | Storage::Lent(_, size) => *size,
             Storage::Vector(vector) => vector.capacity(),
+            Storage::Loan(loan) => loan.length,
         }
     }
 
@@ -444,7 +449,10 @@ impl StreamBuffer {
         if n == 0 {
             return SharedBytes::default();
         }
-        let piece = if n >= SHARE_FLOOR && bounded(n, self.capacity()) {
+        let piece = if n >= SHARE_FLOOR
+            && bounded(n, self.capacity())
+            && !matches!(self.storage, Storage::Loan(_))
+        {
             self.share(n)
         } else {
             SharedBytes::copy(&self.data()[..n])
@@ -483,6 +491,7 @@ impl StreamBuffer {
                 self.split = self.head + n;
                 SharedBytes::from_vector(Arc::clone(vector), address, n)
             }
+            Storage::Loan(_) => unreachable!("pieces of a loan are copied"),
             Storage::None => unreachable!("data without storage"),
         }
     }
@@ -526,6 +535,11 @@ impl StreamBuffer {
     /// empty loan holds no storage.
     pub fn lend_up_to(&mut self, limit: usize) -> StreamBufferLoan {
         let size = self.offer(limit);
+        if size != 0 && matches!(self.storage, Storage::Loan(_)) {
+            // A loan is not lent on: the data moves to storage of its own.
+            let length = self.len();
+            self.relocate(length, size, self.size_for(length, size));
+        }
         if size == 0 {
             return StreamBufferLoan {
                 owner: None,
@@ -539,26 +553,10 @@ impl StreamBuffer {
         self.initialize(self.tail + size);
         // SAFETY: `tail` is within the storage.
         let address = unsafe { self.base.add(self.tail) };
-        let owner = match std::mem::replace(&mut self.storage, Storage::None) {
-            Storage::Block(block) => {
-                let owner = LoanOwner::Block(block.share());
-                self.storage = Storage::Block(block);
-                owner
-            }
-            Storage::Vector(vector) => {
-                let owner = LoanOwner::Vector(Arc::clone(&vector));
-                self.storage = Storage::Vector(vector);
-                owner
-            }
-            Storage::Lease(mut lease, slot) => {
-                // The data stays behind in a view of the slot's front, and
-                // the lease, holding the room after it, goes with the loan.
-                let view = lease.split_to(self.tail - self.split);
-                self.split = self.tail;
-                self.storage = Storage::Lent(view, slot);
-                LoanOwner::Lease(lease)
-            }
-            Storage::Lent(..) | Storage::None => unreachable!("room made in writable storage"),
+        let owner = match &self.storage {
+            Storage::Block(block) => LoanOwner::Block(block.share()),
+            Storage::Vector(vector) => LoanOwner::Vector(Arc::clone(vector)),
+            _ => self.lend_lease(),
         };
         self.end = self.tail;
         self.offered = self.tail;
@@ -567,6 +565,20 @@ impl StreamBuffer {
             address: BytePointer(address),
             length: size,
         }
+    }
+
+    // The owner of a loan from a pool slot: the data stays behind in a view
+    // of the slot's front, and the lease, holding the room after it, goes
+    // with the loan.
+    fn lend_lease(&mut self) -> LoanOwner {
+        let Storage::Lease(mut lease, slot) = std::mem::replace(&mut self.storage, Storage::None)
+        else {
+            unreachable!("room made in writable storage of its own")
+        };
+        let view = lease.split_to(self.tail - self.split);
+        self.split = self.tail;
+        self.storage = Storage::Lent(view, slot);
+        LoanOwner::Lease(lease)
     }
 
     /// Add the first `n` bytes of a loan, which a read filled, after the
@@ -645,6 +657,8 @@ impl StreamBuffer {
             // A lease may take back its whole slot only with no data, since
             // the bytes its split views covered are unspecified once it does.
             Storage::Lease(lease, _) => self.head == self.tail && lease.reclaim(),
+            // Only the loan reaches its room.
+            Storage::Loan(_) => true,
             Storage::Lent(..) | Storage::None => false,
         };
         if reclaimed {
@@ -672,7 +686,7 @@ impl StreamBuffer {
     fn emptied(&mut self) {
         if self.split == 0 {
             let front = match &self.storage {
-                Storage::Block(_) | Storage::Vector(_) => {
+                Storage::Block(_) | Storage::Vector(_) | Storage::Loan(_) => {
                     let capacity = self.capacity();
                     self.end == capacity
                         && capacity <= self.read_size.max(self.reserved).saturating_mul(2)
@@ -801,7 +815,7 @@ impl StreamBuffer {
             // what moving it to a block would, without the allocation.
             let compact = match self.storage {
                 Storage::Block(_) => self.head > 0 && length <= self.head,
-                Storage::Vector(_) if fits => self.head > 0,
+                Storage::Vector(_) | Storage::Loan(_) if fits => self.head > 0,
                 // A pool slot, or a vector, too small for the room: a vector
                 // is not grown, since its allocation is not a block's.
                 _ => {
@@ -926,6 +940,72 @@ impl StreamBuffer {
         self.initialized = initialized.max(length);
         self.end = self.capacity();
         self.offered = length;
+    }
+}
+
+impl From<StreamBufferLoan> for StreamBuffer {
+    /// A buffer whose storage is another buffer's lent spare room, empty,
+    /// offering reads all of it: a reader given it can reach only that room,
+    /// never the lender's data, whatever it does with the buffer. Room it
+    /// needs beyond the loan moves its own data to storage of its own,
+    /// leaving the loan, and a piece taken from it is copied. Its owner gives
+    /// it back with [`into_loan`](StreamBuffer::into_loan) and
+    /// [`restore`](StreamBuffer::restore), committing what was read in
+    /// place; a buffer dropped or leaked instead commits nothing.
+    ///
+    /// ```rust
+    /// use base_buffer::StreamBuffer;
+    ///
+    /// let mut input = StreamBuffer::new();
+    /// input.extend(b"checked");
+    /// let mut read = StreamBuffer::from(input.lend_up_to(64));
+    /// read.extend(b", more");
+    /// // Nothing done with `read` reaches the input's data.
+    /// read.data_mut().fill(b'x');
+    /// read.clear();
+    /// read.extend(b", more");
+    /// let (loan, n) = read.into_loan().unwrap();
+    /// input.restore(loan, n);
+    /// assert_eq!(input.data(), b"checked, more");
+    /// ```
+    fn from(loan: StreamBufferLoan) -> Self {
+        if loan.length == 0 {
+            return Self::new();
+        }
+        Self {
+            base: loan.address,
+            head: 0,
+            tail: 0,
+            end: loan.length,
+            offered: 0,
+            split: 0,
+            initialized: loan.length,
+            read_size: loan.length,
+            reserved: 0,
+            front: 0,
+            idle: 0,
+            pool: None,
+            storage: Storage::Loan(loan),
+        }
+    }
+}
+
+impl StreamBuffer {
+    /// The loan a buffer was built over, given back, with the length of the
+    /// data it holds from the loan's start, for the lender to
+    /// [`restore`](Self::restore); the buffer itself when it no longer holds
+    /// its data there, having moved it to storage of its own, consumed some
+    /// of its front, or been built otherwise, for the lender to copy its data
+    /// instead.
+    pub fn into_loan(mut self) -> Result<(StreamBufferLoan, usize), Self> {
+        if self.head != 0 || !matches!(self.storage, Storage::Loan(_)) {
+            return Err(self);
+        }
+        let length = self.tail;
+        let Storage::Loan(loan) = std::mem::replace(&mut self.storage, Storage::None) else {
+            unreachable!("a loan")
+        };
+        Ok((loan, length))
     }
 }
 
