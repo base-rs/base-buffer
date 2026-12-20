@@ -1017,16 +1017,24 @@ impl StreamBuffer {
     /// [`take_front`](Self::take_front) would share them, at least 512 bytes
     /// and half of the storage, in heap storage: the buffer never writes the
     /// data before the piece's end again until nothing shares it, moving its
-    /// data to other storage first should it need to. Returns whether it
-    /// fenced them; pieces it does not, `share` does not share. A reader that
-    /// hands out what it read by reference fences what may be kept, so that
-    /// whoever holds the reference keeps it without a copy.
+    /// data to other storage first should it need to. A reader that hands out
+    /// what it read by reference fences what may be kept, so that whoever
+    /// holds the reference keeps it without a copy.
+    ///
+    /// `prefix` is written right before the piece and fenced with it, when
+    /// there is room for it that is the buffer's alone: the data before the
+    /// piece, or bytes before the data that were consumed and are not
+    /// shared. A reader that frames what it hands out, as a WebSocket
+    /// decoder writing the header a server sends a message with, shares
+    /// frame and piece as one with `share`. Returns how many bytes of
+    /// `prefix` it wrote, all or none, or `None` when it fenced nothing, in
+    /// which case `share` declines the piece.
     ///
     /// # Panics
     ///
     /// When `piece` is not within the data.
     #[inline]
-    pub fn fence(&mut self, piece: std::ops::Range<usize>) -> bool {
+    pub fn fence(&mut self, piece: std::ops::Range<usize>, prefix: &[u8]) -> Option<usize> {
         assert!(
             piece.start <= piece.end && piece.end <= self.len(),
             "fencing past the data"
@@ -1035,9 +1043,9 @@ impl StreamBuffer {
         // Decided here for most pieces: one shorter than half the room
         // written is shorter than half the storage, and far from all of it.
         if length < SHARE_FLOOR || length.saturating_mul(2) < self.end {
-            return false;
+            return None;
         }
-        self.fence_slowly(piece)
+        self.fence_slowly(piece, prefix)
     }
 
     /// The length from which [`fence`](Self::fence) fences a piece of the
@@ -1054,28 +1062,52 @@ impl StreamBuffer {
         }
     }
 
-    fn fence_slowly(&mut self, piece: std::ops::Range<usize>) -> bool {
+    fn fence_slowly(&mut self, piece: std::ops::Range<usize>, prefix: &[u8]) -> Option<usize> {
         if !bounded(piece.end - piece.start, self.capacity())
             || !matches!(self.storage, Storage::Block(_) | Storage::Vector(_))
         {
-            return false;
+            return None;
         }
+        // The prefix goes in the bytes right before the piece when none of
+        // them is shared: before `split` they may be, and from it on they
+        // are the data, or bytes consumed from it, which were initialized as
+        // data and which nothing else holds.
+        let at = self.head + piece.start;
+        let written = match at.checked_sub(prefix.len()) {
+            Some(from) if from >= self.split => {
+                // SAFETY: `from..at` is within the storage, initialized, and
+                // the buffer's alone to write, as above; `prefix` cannot be
+                // in it while the buffer is borrowed exclusively.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        prefix.as_ptr(),
+                        self.base.add(from).as_ptr(),
+                        prefix.len(),
+                    );
+                }
+                prefix.len()
+            }
+            _ => 0,
+        };
         self.split = self.split.max(self.head + piece.end);
-        true
+        Some(written)
     }
 
-    /// Share `bytes` beyond the buffer's next change without a copy, when
-    /// they lie in data the buffer [fenced](Self::fence); `None` otherwise,
-    /// whatever they are a slice of, for the caller to copy them. It borrows
-    /// the buffer only shared, so whoever holds a slice of its data, and the
-    /// buffer, keeps it.
-    pub fn share(&self, bytes: &[u8]) -> Option<SharedBytes> {
-        let length = bytes.len();
+    /// Share `bytes`, with the `before` bytes right before them, beyond the
+    /// buffer's next change without a copy, when they lie in data the buffer
+    /// [fenced](Self::fence), as a prefix it wrote with a piece lies;
+    /// `None` otherwise, whatever they are a slice of, for the caller to copy
+    /// them. It borrows the buffer only shared, so whoever holds a slice of
+    /// its data, and the buffer, keeps it.
+    pub fn share(&self, bytes: &[u8], before: usize) -> Option<SharedBytes> {
+        let length = bytes.len().checked_add(before)?;
         // Where the bytes start in the storage, if they are in it: a slice
         // of the storage's fenced bytes lies wholly before `split`, and a
         // slice of anything else, alive and so elsewhere, does not.
-        let start = (bytes.as_ptr() as usize).wrapping_sub(self.base.0.as_ptr() as usize);
-        if length == 0 || start >= self.split || length > self.split - start {
+        let start = (bytes.as_ptr() as usize)
+            .wrapping_sub(self.base.0.as_ptr() as usize)
+            .wrapping_sub(before);
+        if bytes.is_empty() || start >= self.split || length > self.split - start {
             return None;
         }
         // SAFETY: `start` is within the storage, before `split`.
