@@ -1163,3 +1163,75 @@ fn a_pooled_loan_restored_from_a_buffer_gives_the_lease_back() {
     input.clear();
     assert!(pool.try_acquire().is_some());
 }
+
+#[test]
+fn fenced_data_is_shared_from_a_shared_borrow_and_never_written_again() {
+    for vector in [false, true] {
+        let mut buffer = StreamBuffer::with_read_size(R);
+        if vector {
+            buffer.adopt(vec![b'v'; 2 * R]);
+            buffer.advance(2 * R);
+        }
+        let length = 3 * R / 2;
+        read(&mut buffer, &vec![b'a'; length]);
+        read(&mut buffer, b"rest");
+        let capacity = buffer.capacity();
+        let floor = buffer.fence_floor();
+        assert!(
+            floor >= SHARE_FLOOR && floor <= capacity.div_ceil(2),
+            "{floor} {capacity}"
+        );
+        // Too short, or not half of the storage, a piece is not fenced.
+        assert!(!buffer.fence(0..SHARE_FLOOR - 1));
+        assert!(!buffer.fence(4..floor - 1 + 4));
+        assert!(buffer.share(&buffer.data()[..length]).is_none());
+        // Fenced, it is shared where it lies, and so is any part of it.
+        assert!(buffer.fence(0..length));
+        let piece = buffer.share(&buffer.data()[..length]).expect("shared");
+        assert_eq!(piece.as_ptr(), buffer.data().as_ptr());
+        assert_eq!(buffer.share(&buffer.data()[1..10]).unwrap(), [b'a'; 9]);
+        // Not past the fence, not empty, and nothing else.
+        assert!(
+            buffer
+                .share(&buffer.data()[length - 1..length + 1])
+                .is_none()
+        );
+        assert!(buffer.share(&[]).is_none());
+        assert!(buffer.share(&[b'a'; 8]).is_none());
+        // Sharing a shorter front never lowers the fence after it.
+        let taken = capacity.div_ceil(2);
+        assert!(taken < length);
+        let front = buffer.take_front(taken);
+        assert!(shares(&buffer, &front));
+        let rest = length - taken;
+        assert_eq!(
+            buffer.share(&buffer.data()[..rest]).unwrap(),
+            vec![b'a'; rest]
+        );
+        // Written again only where nothing is shared, so the pieces stay.
+        buffer.data_mut().fill(b'x');
+        read(&mut buffer, &[b'y'; 4 * R]);
+        buffer.clear();
+        read(&mut buffer, &[b'z'; R]);
+        assert_eq!(piece, vec![b'a'; length]);
+        assert_eq!(front, vec![b'a'; taken]);
+        // Once nothing shares it, the storage is written from its front.
+        drop((piece, front));
+        buffer.clear();
+        read(&mut buffer, b"again");
+        assert_eq!(buffer.data(), b"again");
+    }
+    // Pool slots and loans are not fenced.
+    let mut pooled = StreamBuffer::with_read_size(R).with_pool(pool(1));
+    read(&mut pooled, &[b'p'; R]);
+    assert_eq!(pooled.fence_floor(), usize::MAX);
+    assert!(!pooled.fence(0..R));
+    let mut input = StreamBuffer::with_read_size(R);
+    let mut lent = StreamBuffer::new();
+    input.lend_to(&mut lent);
+    read(&mut lent, &[b'l'; R]);
+    assert_eq!(lent.fence_floor(), usize::MAX);
+    assert!(!lent.fence(0..R));
+    assert!(catch_unwind(AssertUnwindSafe(|| lent.fence(0..R + 1))).is_err());
+    assert_eq!(SharedBytes::copy_from_slice(b"copy"), b"copy");
+}

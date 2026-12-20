@@ -453,7 +453,7 @@ impl StreamBuffer {
             && bounded(n, self.capacity())
             && !matches!(self.storage, Storage::Loan(_))
         {
-            self.share(n)
+            self.share_front(n)
         } else {
             SharedBytes::copy(&self.data()[..n])
         };
@@ -466,13 +466,14 @@ impl StreamBuffer {
 
     // The first `n` bytes of the data, shared without a copy; the buffer
     // never writes them again until nothing else holds them.
-    fn share(&mut self, n: usize) -> SharedBytes {
+    fn share_front(&mut self, n: usize) -> SharedBytes {
         // SAFETY: `head` is within the storage.
         let address = unsafe { self.base.add(self.head) };
         let capacity = self.capacity();
         match &mut self.storage {
             Storage::Block(block) => {
-                self.split = self.head + n;
+                // Never below a fence before it.
+                self.split = self.split.max(self.head + n);
                 SharedBytes::from_block(block.share(), address, n)
             }
             Storage::Lease(lease, _) => {
@@ -488,7 +489,7 @@ impl StreamBuffer {
                 SharedBytes::from_slot(frozen.clone(), capacity, address, n)
             }
             Storage::Vector(vector) => {
-                self.split = self.head + n;
+                self.split = self.split.max(self.head + n);
                 SharedBytes::from_vector(Arc::clone(vector), address, n)
             }
             Storage::Loan(_) => unreachable!("pieces of a loan are copied"),
@@ -1011,6 +1012,85 @@ impl StreamBuffer {
 }
 
 impl StreamBuffer {
+    /// Let [`share`](Self::share) share the data's bytes in `piece` without a
+    /// copy, when they are large enough to share as
+    /// [`take_front`](Self::take_front) would share them, at least 512 bytes
+    /// and half of the storage, in heap storage: the buffer never writes the
+    /// data before the piece's end again until nothing shares it, moving its
+    /// data to other storage first should it need to. Returns whether it
+    /// fenced them; pieces it does not, `share` does not share. A reader that
+    /// hands out what it read by reference fences what may be kept, so that
+    /// whoever holds the reference keeps it without a copy.
+    ///
+    /// # Panics
+    ///
+    /// When `piece` is not within the data.
+    #[inline]
+    pub fn fence(&mut self, piece: std::ops::Range<usize>) -> bool {
+        assert!(
+            piece.start <= piece.end && piece.end <= self.len(),
+            "fencing past the data"
+        );
+        let length = piece.end - piece.start;
+        // Decided here for most pieces: one shorter than half the room
+        // written is shorter than half the storage, and far from all of it.
+        if length < SHARE_FLOOR || length.saturating_mul(2) < self.end {
+            return false;
+        }
+        self.fence_slowly(piece)
+    }
+
+    /// The length from which [`fence`](Self::fence) fences a piece of the
+    /// data as the storage is now, and so [`share`](Self::share) can share
+    /// it: shorter pieces are copied when kept. `usize::MAX` when the
+    /// storage is not of a kind it fences.
+    #[inline]
+    pub fn fence_floor(&self) -> usize {
+        match self.storage {
+            // As `fence` rejects a piece at once: no fenced piece is shorter,
+            // since the room written is never more than the storage.
+            Storage::Block(_) | Storage::Vector(_) => SHARE_FLOOR.max(self.end.div_ceil(2)),
+            _ => usize::MAX,
+        }
+    }
+
+    fn fence_slowly(&mut self, piece: std::ops::Range<usize>) -> bool {
+        if !bounded(piece.end - piece.start, self.capacity())
+            || !matches!(self.storage, Storage::Block(_) | Storage::Vector(_))
+        {
+            return false;
+        }
+        self.split = self.split.max(self.head + piece.end);
+        true
+    }
+
+    /// Share `bytes` beyond the buffer's next change without a copy, when
+    /// they lie in data the buffer [fenced](Self::fence); `None` otherwise,
+    /// whatever they are a slice of, for the caller to copy them. It borrows
+    /// the buffer only shared, so whoever holds a slice of its data, and the
+    /// buffer, keeps it.
+    pub fn share(&self, bytes: &[u8]) -> Option<SharedBytes> {
+        let length = bytes.len();
+        // Where the bytes start in the storage, if they are in it: a slice
+        // of the storage's fenced bytes lies wholly before `split`, and a
+        // slice of anything else, alive and so elsewhere, does not.
+        let start = (bytes.as_ptr() as usize).wrapping_sub(self.base.0.as_ptr() as usize);
+        if length == 0 || start >= self.split || length > self.split - start {
+            return None;
+        }
+        // SAFETY: `start` is within the storage, before `split`.
+        let address = unsafe { self.base.add(start) };
+        match &self.storage {
+            Storage::Block(block) => Some(SharedBytes::from_block(block.share(), address, length)),
+            Storage::Vector(vector) => Some(SharedBytes::from_vector(
+                Arc::clone(vector),
+                address,
+                length,
+            )),
+            _ => None,
+        }
+    }
+
     /// Lend the spare room, as [`lend`](Self::lend) does, as `target`'s
     /// storage, as `*target = StreamBuffer::from(self.lend())` does, but
     /// reusing `target` in place: what it held before is dropped, its data

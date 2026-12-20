@@ -103,6 +103,12 @@ impl SharedBytes {
         }
     }
 
+    /// A copy of `bytes`, in a heap block of its own.
+    #[inline]
+    pub fn copy_from_slice(bytes: &[u8]) -> Self {
+        Self::copy(bytes)
+    }
+
     /// Bytes an owner keeps, such as `Bytes`, a `String` or a memory map,
     /// which every clone shares. The owner's bytes at this call are the ones
     /// shared, whatever it returns later.
