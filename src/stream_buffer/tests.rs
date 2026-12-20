@@ -1074,3 +1074,92 @@ fn a_leaked_buffer_over_a_loan_commits_nothing() {
     assert_eq!(&input.data()[..7], b"checked");
     assert_eq!(input.len(), 7 + R);
 }
+
+#[test]
+fn a_buffer_lent_to_again_and_again_commits_in_place() {
+    for storage in ["heap", "pool", "vector"] {
+        let mut input = StreamBuffer::with_read_size(R);
+        match storage {
+            "pool" => input = input.with_pool(HeapBufferPool::new(1, 4 * R).unwrap()),
+            "vector" => input.adopt(Vec::with_capacity(4 * R)),
+            _ => {}
+        }
+        // What the target held before is dropped, pool and data with it.
+        let mut lent = StreamBuffer::with_read_size(1).with_pool(pool(1));
+        read(&mut lent, b"stale");
+        let mut expected = Vec::new();
+        for round in 0..4u8 {
+            read(&mut input, &[round]);
+            expected.push(round);
+            input.lend_to(&mut lent);
+            let address = input.data().as_ptr();
+            assert_eq!(lent.capacity(), R);
+            assert_eq!(lent.read_size(), R);
+            assert!(lent.is_empty() && lent.pool.is_none());
+            read(&mut lent, b"read");
+            assert!(input.restore_from(&mut lent));
+            expected.extend(b"read");
+            assert_eq!(input.data(), expected);
+            assert_eq!(input.data().as_ptr(), address, "{storage}");
+            assert!(lent.is_empty() && lent.capacity() == 0);
+            // Nothing left to take back.
+            assert!(!input.restore_from(&mut lent));
+            if round == 1 {
+                // Emptied, the input starts again at its front.
+                let length = input.len();
+                input.advance(length);
+                expected.clear();
+            }
+        }
+    }
+}
+
+#[test]
+fn restoring_from_a_buffer_not_holding_its_data_at_the_loan_refuses_it() {
+    let mut input = StreamBuffer::with_read_size(R);
+    read(&mut input, b"checked");
+    // A buffer over no loan.
+    let mut other = StreamBuffer::from(b"other".to_vec());
+    assert!(!input.restore_from(&mut other));
+    assert_eq!(
+        (input.data(), other.data()),
+        (&b"checked"[..], &b"other"[..])
+    );
+    // Consumed at its front.
+    let mut lent = StreamBuffer::new();
+    input.lend_to(&mut lent);
+    read(&mut lent, b"abc");
+    lent.advance(1);
+    assert!(!input.restore_from(&mut lent));
+    assert_eq!(lent.data(), b"bc");
+    // Moved to storage of its own, past the loan.
+    input.lend_to(&mut lent);
+    read(&mut lent, &[b'x'; R + 1]);
+    assert!(!input.restore_from(&mut lent));
+    assert_eq!(lent.len(), R + 1);
+    assert_eq!(input.data(), b"checked");
+    // A loan the input has moved on from, once it wrote again, is copied.
+    input.lend_to(&mut lent);
+    read(&mut lent, b"late");
+    input.extend(b"!");
+    assert!(input.restore_from(&mut lent));
+    assert_eq!(input.data(), b"checked!late");
+    assert!(lent.is_empty() && lent.capacity() == 0);
+}
+
+#[test]
+fn a_pooled_loan_restored_from_a_buffer_gives_the_lease_back() {
+    // A slot with room for the data and the loan.
+    let pool = HeapBufferPool::new(1, 4 * R).unwrap();
+    let mut input = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    read(&mut input, b"checked");
+    let mut lent = StreamBuffer::new();
+    input.lend_to(&mut lent);
+    assert!(matches!(input.storage, Storage::Lent(..)));
+    read(&mut lent, b", more");
+    assert!(input.restore_from(&mut lent));
+    assert!(matches!(input.storage, Storage::Lease(..)));
+    assert_eq!(input.data(), b"checked, more");
+    input.clear();
+    assert!(pool.try_acquire().is_some());
+}

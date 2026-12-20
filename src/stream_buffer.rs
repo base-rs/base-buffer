@@ -1010,6 +1010,80 @@ impl StreamBuffer {
     }
 }
 
+impl StreamBuffer {
+    /// Lend the spare room, as [`lend`](Self::lend) does, as `target`'s
+    /// storage, as `*target = StreamBuffer::from(self.lend())` does, but
+    /// reusing `target` in place: what it held before is dropped, its data
+    /// with it. An owner that lends to the same buffer for each read, and
+    /// takes it back with [`restore_from`](Self::restore_from), builds no
+    /// buffer per read.
+    #[inline]
+    pub fn lend_to(&mut self, target: &mut StreamBuffer) {
+        // Never empty: the room lent is at least the read size.
+        let loan = self.lend();
+        let length = loan.length;
+        target.base = loan.address;
+        target.storage = Storage::Loan(loan);
+        target.head = 0;
+        target.tail = 0;
+        target.end = length;
+        target.offered = 0;
+        target.split = 0;
+        target.initialized = length;
+        target.read_size = length;
+        target.reserved = 0;
+        target.front = 0;
+        target.idle = 0;
+        if target.pool.is_some() {
+            target.pool = None;
+        }
+    }
+
+    /// Take back the loan `target` was built over and add the data it holds
+    /// from the loan's start after the data, as
+    /// [`take_loan`](Self::take_loan) and then [`restore`](Self::restore)
+    /// do, in place when the loan is this buffer's room still, leaving
+    /// `target` empty, without storage; `false`, leaving both as they are,
+    /// when `target` holds no loan or not its data there, for the owner to
+    /// copy its data instead.
+    #[inline]
+    pub fn restore_from(&mut self, target: &mut StreamBuffer) -> bool {
+        let Storage::Loan(loan) = &target.storage else {
+            return false;
+        };
+        if target.head != 0 {
+            return false;
+        }
+        let n = target.tail;
+        // SAFETY: `tail` is within the storage, or 0 with none.
+        let here = unsafe { self.base.add(self.tail) };
+        let in_place = self.end == self.tail
+            && loan.address.0 == here
+            && matches!(
+                (&loan.owner, &self.storage),
+                (Some(LoanOwner::Block(_)), Storage::Block(_))
+                    | (Some(LoanOwner::Vector(_)), Storage::Vector(_))
+            );
+        if in_place {
+            self.end = self.capacity();
+            self.tail += n;
+            self.offered = self.tail;
+            target.storage = Storage::None;
+        } else {
+            let Storage::Loan(loan) = std::mem::replace(&mut target.storage, Storage::None) else {
+                unreachable!("a loan")
+            };
+            self.restore(loan, n);
+        }
+        target.base = BytePointer::DANGLING;
+        target.tail = 0;
+        target.end = 0;
+        target.offered = 0;
+        target.initialized = 0;
+        true
+    }
+}
+
 impl From<Vec<u8>> for StreamBuffer {
     /// A buffer whose storage is the vector and whose data its bytes, reading
     /// 16 KiB at a time once it needs more room, as
