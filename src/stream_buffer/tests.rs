@@ -1226,6 +1226,11 @@ fn fenced_data_is_shared_from_a_shared_borrow_and_never_written_again() {
     read(&mut pooled, &[b'p'; R]);
     assert_eq!(pooled.fence_floor(), usize::MAX);
     assert!(!pooled.fence(0..R));
+    // A piece of a slot shared from its front lies before the mark, and is
+    // not shared again from a shared borrow, since the lease holds the slot.
+    let piece = pooled.take_front(R);
+    assert!(shares(&pooled, &piece));
+    assert!(pooled.share(&piece).is_none());
     let mut input = StreamBuffer::with_read_size(R);
     let mut lent = StreamBuffer::new();
     input.lend_to(&mut lent);
