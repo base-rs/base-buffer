@@ -1006,13 +1006,13 @@ fn nothing_done_with_a_buffer_over_a_loan_reaches_the_lender() {
     read(&mut lent, &[b'y'; R - 4]);
     assert_eq!(lent.len(), R);
     assert!(lent.take_loan().is_some());
-    // Consumed at its front, it holds its data elsewhere than the loan's
-    // start, and is given back as it is.
+    // Consumed at its front, its data moves to the loan's start.
     let mut lent = StreamBuffer::from(input.lend());
     read(&mut lent, b"abc");
     lent.advance(1);
-    assert!(lent.take_loan().is_none());
-    assert_eq!(lent.data(), b"bc");
+    let (loan, n) = lent.take_loan().unwrap();
+    assert_eq!(&loan.as_ref()[..n], b"bc");
+    drop(loan);
     // Growing past the loan moves only its own data.
     let mut lent = StreamBuffer::from(input.lend());
     read(&mut lent, &[b'z'; R * 3]);
@@ -1073,4 +1073,74 @@ fn a_leaked_buffer_over_a_loan_commits_nothing() {
     read(&mut input, &[b'!'; R]);
     assert_eq!(&input.data()[..7], b"checked");
     assert_eq!(input.len(), 7 + R);
+}
+
+#[test]
+fn a_pinned_loan_restored_in_place_unpins_the_storage() {
+    let mut input = StreamBuffer::with_read_size(R);
+    read(&mut input, b"checked");
+    let loan = input.lend_pinned_up_to(usize::MAX);
+    assert!(input.pinned);
+    let address = input.data().as_ptr();
+    let mut lent = StreamBuffer::from(loan);
+    read(&mut lent, b", more");
+    let (loan, n) = lent.take_loan().unwrap();
+    input.restore(loan, n);
+    assert!(!input.pinned);
+    assert_eq!(input.data(), b"checked, more");
+    assert_eq!(input.data().as_ptr(), address);
+    // The room is the buffer's again, in place.
+    read(&mut input, b"!");
+    assert_eq!(input.data().as_ptr(), address);
+    // Pinned once, it lends counted until restored; a pool slot is lent
+    // counted too.
+    let first = input.lend_pinned_up_to(8);
+    let second = input.lend_pinned_up_to(8);
+    assert!(matches!(second.owner, Some(LoanOwner::Block(_))));
+    input.restore(second, 0);
+    input.restore(first, 0);
+    let mut pooled = StreamBuffer::with_read_size(R).with_pool(pool(1));
+    read(&mut pooled, b"slot");
+    let loan = pooled.lend_pinned_up_to(8);
+    assert!(matches!(loan.owner, Some(LoanOwner::Lease(_))));
+    pooled.restore(loan, 0);
+    assert_eq!(StreamBuffer::new().lend_pinned_up_to(0).as_ref(), b"");
+}
+
+// The cases below leak the storage, as they must: Miri runs them on their
+// own, with leaks allowed, to check that nothing reaches freed memory.
+#[test]
+#[cfg_attr(miri, ignore = "leaks the pinned storage, as it must")]
+fn pinned_storage_outlives_the_buffer_and_its_moves() {
+    // Moved to other storage while lent, the buffer leaves the room to the
+    // loan, which is restored by copy.
+    let mut input = StreamBuffer::with_read_size(R);
+    read(&mut input, b"checked");
+    let (n, loan) = owned_read(input.lend_pinned_up_to(usize::MAX), b", lent");
+    read(&mut input, &[b'.'; R * 2]);
+    assert!(!input.pinned);
+    input.restore(loan, n);
+    assert_eq!(&input.data()[..7], b"checked");
+    assert!(input.data().ends_with(b", lent"));
+    // Dropped while lent, the buffer leaves the room to the loan.
+    let mut input = StreamBuffer::with_read_size(R);
+    read(&mut input, b"checked");
+    let mut loan = input.lend_pinned_up_to(usize::MAX);
+    drop(input);
+    loan.as_mut().fill(b'x');
+    assert!(loan.as_ref().iter().all(|&byte| byte == b'x'));
+    // A loan dropped unrestored leaves the buffer pinned until it moves on.
+    let mut input = StreamBuffer::with_read_size(R);
+    read(&mut input, b"checked");
+    drop(input.lend_pinned_up_to(usize::MAX));
+    input.clear();
+    read(&mut input, b"again");
+    assert_eq!(input.data(), b"again");
+    // Released or adopting while lent, the same.
+    let mut input = StreamBuffer::with_read_size(R);
+    read(&mut input, b"checked");
+    let loan = input.lend_pinned_up_to(usize::MAX);
+    input.adopt(b"adopted".to_vec());
+    assert_eq!(input.data(), b"checkedadopted");
+    input.restore(loan, 0);
 }

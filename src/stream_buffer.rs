@@ -119,6 +119,12 @@ pub struct StreamBuffer {
     // keeps, while its storage is larger than that.
     idle: u8,
     pool: Option<HeapBufferPool>,
+    // Whether the room after the data is lent with `lend_pinned_up_to`,
+    // without a counted handle: until that loan is restored in place, the
+    // buffer never writes the room again, and leaks the storage rather than
+    // freeing it, so that the loan's room stays alive however long the loan
+    // lives.
+    pinned: bool,
 }
 
 // The storage a buffer holds. A pool slot's size is recorded when the slot
@@ -179,6 +185,7 @@ impl StreamBuffer {
             front: 0,
             idle: 0,
             pool: None,
+            pinned: false,
         }
     }
 
@@ -529,6 +536,49 @@ impl StreamBuffer {
         self.lend_up_to(usize::MAX)
     }
 
+    /// Lend at most `limit` bytes of spare room, as
+    /// [`lend_up_to`](Self::lend_up_to) does, without a counted handle on the
+    /// storage: the buffer marks its storage lent instead, so lending and
+    /// restoring cost no atomic operation. Until the loan is restored in
+    /// place, the buffer never writes the room again, and leaks its storage
+    /// rather than freeing it, when it moves to other storage, releases it or
+    /// is dropped, so the loan's room stays alive whatever becomes of either.
+    /// A loan restored in place, as an owner lending its room for one read
+    /// restores it, costs nothing more; one dropped, kept, or restored
+    /// elsewhere leaks the storage once the buffer moves on. A pool slot is
+    /// lent as `lend_up_to` lends it.
+    pub fn lend_pinned_up_to(&mut self, limit: usize) -> StreamBufferLoan {
+        if !matches!(self.storage, Storage::Block(_) | Storage::Vector(_)) || self.pinned {
+            return self.lend_up_to(limit);
+        }
+        let size = self.offer(limit);
+        if size == 0 {
+            return StreamBufferLoan {
+                owner: None,
+                address: BytePointer::DANGLING,
+                length: 0,
+            };
+        }
+        if self.end - self.tail < size {
+            self.make_room(size);
+            if !matches!(self.storage, Storage::Block(_) | Storage::Vector(_)) {
+                // Room made in a pool slot.
+                return self.lend_up_to(limit);
+            }
+        }
+        self.initialize(self.tail + size);
+        // SAFETY: `tail` is within the storage.
+        let address = unsafe { self.base.add(self.tail) };
+        self.pinned = true;
+        self.end = self.tail;
+        self.offered = self.tail;
+        StreamBufferLoan {
+            owner: Some(LoanOwner::Pinned),
+            address: BytePointer(address),
+            length: size,
+        }
+    }
+
     /// Lend at most `limit` bytes of spare room, as [`lend`](Self::lend)
     /// does. The buffer writes after its data again once the loan is
     /// restored; until then, writing moves its data to other storage. An
@@ -603,10 +653,20 @@ impl StreamBuffer {
                 (Some(LoanOwner::Block(_)), Storage::Block(_))
                     | (Some(LoanOwner::Vector(_)), Storage::Vector(_))
                     | (Some(LoanOwner::Lease(_)), Storage::Lent(..))
-            );
+            )
+            // A loan without a count is this buffer's only while it is
+            // pinned: no other storage was lent that way at this address.
+            || self.pinned
+                && self.end == self.tail
+                && loan.address.0 == here
+                && matches!(loan.owner, Some(LoanOwner::Pinned));
         if !in_place {
             self.extend(&loan.as_ref()[..n]);
             return;
+        }
+        if matches!(loan.owner, Some(LoanOwner::Pinned)) {
+            // The loan without a count is back: the room is the buffer's.
+            self.pinned = false;
         }
         if let Some(LoanOwner::Lease(lease)) = loan.owner
             && let Storage::Lent(_, slot) = self.storage
@@ -617,6 +677,17 @@ impl StreamBuffer {
         self.end = self.capacity();
         self.tail += n;
         self.offered = self.tail;
+    }
+
+    // Replace the storage, dropping the old one, or leaking it while its room
+    // is lent without a count, since that loan may still reach it.
+    #[inline]
+    fn replace_storage(&mut self, storage: Storage) {
+        let old = std::mem::replace(&mut self.storage, storage);
+        if self.pinned {
+            self.pinned = false;
+            std::mem::forget(old);
+        }
     }
 
     // The room a read is offered, at most `limit`.
@@ -646,6 +717,10 @@ impl StreamBuffer {
     // it, starting again at its front without data: one atomic load when it
     // has shared or lent some of it.
     fn reclaim(&mut self) -> bool {
+        if self.pinned {
+            // The room after the data is lent without a count.
+            return false;
+        }
         let reclaimed = match &mut self.storage {
             Storage::Block(block) => {
                 (self.split == 0 && self.end == block.capacity()) || block.is_unique()
@@ -768,7 +843,7 @@ impl StreamBuffer {
 
     // Drop the storage, keeping no data.
     fn release(&mut self) {
-        self.storage = Storage::None;
+        self.replace_storage(Storage::None);
         self.base = BytePointer::DANGLING;
         self.front = 0;
         self.head = 0;
@@ -931,7 +1006,7 @@ impl StreamBuffer {
                 length,
             );
         }
-        self.storage = storage;
+        self.replace_storage(storage);
         self.base = base;
         self.head = 0;
         self.front = 0;
@@ -940,6 +1015,15 @@ impl StreamBuffer {
         self.initialized = initialized.max(length);
         self.end = self.capacity();
         self.offered = length;
+    }
+}
+
+impl Drop for StreamBuffer {
+    fn drop(&mut self) {
+        if self.pinned {
+            // A loan without a count may still reach the room.
+            std::mem::forget(std::mem::replace(&mut self.storage, Storage::None));
+        }
     }
 }
 
@@ -985,6 +1069,7 @@ impl From<StreamBufferLoan> for StreamBuffer {
             front: 0,
             idle: 0,
             pool: None,
+            pinned: false,
             storage: Storage::Loan(loan),
         }
     }
@@ -992,14 +1077,28 @@ impl From<StreamBufferLoan> for StreamBuffer {
 
 impl StreamBuffer {
     /// Take the loan a buffer was built over back, with the length of the
-    /// data it holds from the loan's start, for the lender to
-    /// [`restore`](Self::restore), leaving the buffer empty; `None`, leaving
-    /// the buffer as it is, when it no longer holds its data there, having
-    /// moved it to storage of its own or consumed some of its front, or was
-    /// built otherwise, for the lender to copy its data instead.
+    /// data it holds from the loan's start, moved there first when some of
+    /// its front was consumed, for the lender to [`restore`](Self::restore),
+    /// leaving the buffer empty; `None`, leaving the buffer as it is, when its
+    /// data moved to storage of its own, or it was built otherwise, for the
+    /// lender to copy its data instead.
     pub fn take_loan(&mut self) -> Option<(StreamBufferLoan, usize)> {
-        if self.head != 0 || !matches!(self.storage, Storage::Loan(_)) {
+        if !matches!(self.storage, Storage::Loan(_)) {
             return None;
+        }
+        if self.head != 0 {
+            let length = self.len();
+            // SAFETY: both ranges are within the loan's room, which only this
+            // buffer reaches; `copy` allows them to overlap.
+            unsafe {
+                std::ptr::copy(
+                    self.base.add(self.head).as_ptr(),
+                    self.base.0.as_ptr(),
+                    length,
+                );
+            }
+            self.head = 0;
+            self.tail = length;
         }
         let length = self.tail;
         let Storage::Loan(loan) = std::mem::replace(&mut self.storage, Storage::None) else {
@@ -1065,6 +1164,9 @@ enum LoanOwner {
     // The slot's lease, whose range starts at the room: the buffer keeps the
     // data before it in a view.
     Lease(#[allow(dead_code)] BufferLease),
+    // Nothing: the lender, pinned, keeps the room alive, leaking its storage
+    // rather than freeing it until the loan is restored in place.
+    Pinned,
 }
 
 impl AsRef<[u8]> for StreamBufferLoan {
