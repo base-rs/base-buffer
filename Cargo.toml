@@ -13,7 +13,7 @@ categories = ["network-programming", "data-structures", "memory-management"]
 include = ["src/**", "tests/**", "design/**", "Cargo.toml", "readme.md", "license.md", "releases.md"]
 
 [dependencies]
-base-scheduler = "0.6.8"
+base-scheduler = "0.7"
 
 [dev-dependencies]
 futures-lite = "2.6.1"

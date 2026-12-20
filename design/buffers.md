@@ -238,7 +238,7 @@ base-scheduler's types are part of this crate's public interface: `with_pool` ta
 
 ## Release order
 
-The crate requires base-scheduler 0.6.8, for the lease split, published on crates.io, and its lockfile resolves against it. base-http depends on this crate, so this crate is released before base-http's body buffers. The next release, planned as 0.1.1, is 0.2, decided by the user on 2026-12-17, as it moves to base-scheduler 0.7 in the coordinated naming round; base-scheduler 0.7 is about to be released, and once it is, this crate's dependency moves to it, with base-http's. It adds lazy shrinking, adopting vectors, buffers over loans with `From<StreamBufferLoan>` and `take_loan`, and the unwind-safety traits, and removes nothing released, and is released before base-http's WebSocket decoder, which uses `adopt` and buffers over loans.
+The crate requires base-scheduler 0.7, whose buffer types it uses and exposes, published on crates.io, and its lockfile resolves against it; it moved from 0.6.8, which added the lease split, on 2026-12-20, when 0.7.0 was published. base-http depends on this crate, so this crate is released before base-http's body buffers. The next release, planned as 0.1.1, is 0.2, decided by the user on 2026-12-17, as it moves to base-scheduler 0.7 in the coordinated naming round, and base-http's dependency moves with it. It adds lazy shrinking, adopting vectors, buffers over loans with `From<StreamBufferLoan>` and `take_loan`, and the unwind-safety traits, and removes nothing released, and is released before base-http's WebSocket decoder, which uses `adopt` and buffers over loans.
 
 ## History
 
