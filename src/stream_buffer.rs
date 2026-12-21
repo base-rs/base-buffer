@@ -1048,18 +1048,18 @@ impl StreamBuffer {
         self.fence_slowly(piece, prefix)
     }
 
-    /// The length from which [`fence`](Self::fence) fences a piece of the
-    /// data as the storage is now, and so [`share`](Self::share) can share
-    /// it: shorter pieces are copied when kept. `usize::MAX` when the
-    /// storage is not of a kind it fences.
+    /// The length below which [`fence`](Self::fence) fences no piece of the
+    /// data as the storage is now, and so [`share`](Self::share) shares
+    /// none: shorter pieces are copied when kept. Storage of a kind it does
+    /// not fence, a pool slot's or a loan's, it fences no piece of at all,
+    /// however long; the floor is the same, so that it is told without
+    /// asking what the storage is, which a reader asking for every piece it
+    /// finds would pay for each.
     #[inline]
     pub fn fence_floor(&self) -> usize {
-        match self.storage {
-            // As `fence` rejects a piece at once: no fenced piece is shorter,
-            // since the room written is never more than the storage.
-            Storage::Block(_) | Storage::Vector(_) => SHARE_FLOOR.max(self.end.div_ceil(2)),
-            _ => usize::MAX,
-        }
+        // As `fence` rejects a piece at once: no fenced piece is shorter,
+        // since the room written is never more than the storage.
+        SHARE_FLOOR.max(self.end.div_ceil(2))
     }
 
     fn fence_slowly(&mut self, piece: std::ops::Range<usize>, prefix: &[u8]) -> Option<usize> {
