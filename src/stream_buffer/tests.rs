@@ -1081,7 +1081,15 @@ fn a_buffer_lent_to_again_and_again_commits_in_place() {
         let mut input = StreamBuffer::with_read_size(R);
         match storage {
             "pool" => input = input.with_pool(HeapBufferPool::new(1, 4 * R).unwrap()),
-            "vector" => input.adopt(Vec::with_capacity(4 * R)),
+            "vector" => {
+                // An empty vector is dropped, so one byte is adopted with
+                // it, then consumed.
+                let mut vector = Vec::with_capacity(4 * R);
+                vector.push(0);
+                input.adopt(vector);
+                input.advance(1);
+                assert!(matches!(input.storage, Storage::Vector(_)));
+            }
             _ => {}
         }
         // What the target held before is dropped, pool and data with it.
@@ -1097,6 +1105,12 @@ fn a_buffer_lent_to_again_and_again_commits_in_place() {
             assert_eq!(lent.read_size(), R);
             assert!(lent.is_empty() && lent.pool.is_none());
             read(&mut lent, b"read");
+            // Taken back in place, as the input's own room, not copied into
+            // it, which would leave the data where it is too.
+            let Storage::Loan(loan) = &lent.storage else {
+                panic!("a loan");
+            };
+            assert!(input.lent_here(loan), "{storage}");
             assert!(input.restore_from(&mut lent));
             expected.extend(b"read");
             assert_eq!(input.data(), expected);
@@ -1271,6 +1285,14 @@ fn a_prefix_is_written_before_a_fenced_piece_where_it_is_the_buffers_alone() {
     read(&mut buffer, &[b'd'; R]);
     assert_eq!(buffer.fence(0..R, b"shared"), Some(0));
     assert_eq!(piece, [b'c'; R]);
+    // Nor over bytes shared from the front of the same storage, right
+    // before the piece.
+    let mut buffer = StreamBuffer::with_read_size(2 * R);
+    read(&mut buffer, &[b'f'; 2 * R]);
+    let piece = buffer.take_front(R);
+    assert_eq!(buffer.data().as_ptr(), piece.as_ptr().wrapping_add(R));
+    assert_eq!(buffer.fence(0..R, b"XY"), Some(0));
+    assert_eq!(piece, [b'f'; R]);
     // Nothing is written when nothing is fenced.
     let mut buffer = StreamBuffer::with_read_size(4 * R);
     read(&mut buffer, b"xy");

@@ -96,6 +96,12 @@ unsafe impl Send for Block {}
 unsafe impl Sync for Block {}
 
 impl Block {
+    /// Whether `other` holds the same block.
+    #[inline]
+    pub(crate) fn same(&self, other: &Block) -> bool {
+        self.header == other.header
+    }
+
     /// A new block of at least `capacity` bytes, rounded up to whole units,
     /// with one holder.
     #[inline]

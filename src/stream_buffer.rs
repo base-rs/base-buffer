@@ -593,19 +593,7 @@ impl StreamBuffer {
     /// When `n` is longer than the loan.
     pub fn restore(&mut self, loan: StreamBufferLoan, n: usize) {
         assert!(n <= loan.length, "restored past the lent room");
-        // SAFETY: `tail` is within the storage, or 0 with none.
-        let here = unsafe { self.base.add(self.tail) };
-        // In place when the room the loan holds is still right after the
-        // data, in the storage it was lent from.
-        let in_place = self.end == self.tail
-            && loan.address.0 == here
-            && matches!(
-                (&loan.owner, &self.storage),
-                (Some(LoanOwner::Block(_)), Storage::Block(_))
-                    | (Some(LoanOwner::Vector(_)), Storage::Vector(_))
-                    | (Some(LoanOwner::Lease(_)), Storage::Lent(..))
-            );
-        if !in_place {
+        if !self.lent_here(&loan) {
             self.extend(&loan.as_ref()[..n]);
             return;
         }
@@ -618,6 +606,28 @@ impl StreamBuffer {
         self.end = self.capacity();
         self.tail += n;
         self.offered = self.tail;
+    }
+
+    // Whether `loan` is this buffer's room still: lent from its storage, as
+    // the same block, vector or pool slot holds it, and right after the data,
+    // which has not moved on since. Lying wholly within the storage, a loan
+    // at the right address can be no other storage's, even where the
+    // storage's end is another allocation's start, as a full vector's may be.
+    #[inline]
+    fn lent_here(&self, loan: &StreamBufferLoan) -> bool {
+        // SAFETY: `tail` is within the storage, or 0 with none.
+        let here = unsafe { self.base.add(self.tail) };
+        self.end == self.tail
+            && loan.address.0 == here
+            && loan.length <= self.capacity() - self.tail
+            && match (&loan.owner, &self.storage) {
+                (Some(LoanOwner::Block(lent)), Storage::Block(block)) => lent.same(block),
+                (Some(LoanOwner::Vector(lent)), Storage::Vector(vector)) => {
+                    Arc::ptr_eq(lent, vector)
+                }
+                (Some(LoanOwner::Lease(_)), Storage::Lent(..)) => true,
+                _ => false,
+            }
     }
 
     // The room a read is offered, at most `limit`.
@@ -1049,8 +1059,8 @@ impl StreamBuffer {
     }
 
     /// The length below which [`fence`](Self::fence) fences no piece of the
-    /// data as the storage is now, and so [`share`](Self::share) shares
-    /// none: shorter pieces are copied when kept. Storage of a kind it does
+    /// data as the storage is now: a reader keeps shorter pieces it finds by
+    /// copying them, without fencing them first. Storage of a kind it does
     /// not fence, a pool slot's or a loan's, it fences no piece of at all,
     /// however long; the floor is the same, so that it is told without
     /// asking what the storage is, which a reader asking for every piece it
@@ -1094,11 +1104,16 @@ impl StreamBuffer {
     }
 
     /// Share `bytes`, with the `before` bytes right before them, beyond the
-    /// buffer's next change without a copy, when they lie in data the buffer
-    /// [fenced](Self::fence), as a prefix it wrote with a piece lies;
+    /// buffer's next change without a copy, when they lie before the end of
+    /// what the buffer [fenced](Self::fence), in its own heap storage: a
+    /// fenced piece, as a prefix it wrote with a piece lies, any part of one,
+    /// or data before one, which fencing a piece leaves unwritten too;
     /// `None` otherwise, whatever they are a slice of, for the caller to copy
     /// them. It borrows the buffer only shared, so whoever holds a slice of
-    /// its data, and the buffer, keeps it.
+    /// its data, and the buffer, keeps it. What it shares keeps the whole
+    /// storage alive while it is shared, however short, so a reader shares
+    /// the pieces it fenced, which are at least half of the storage, and
+    /// copies others.
     pub fn share(&self, bytes: &[u8], before: usize) -> Option<SharedBytes> {
         let length = bytes.len().checked_add(before)?;
         // Where the bytes start in the storage, if they are in it: a slice
@@ -1167,31 +1182,24 @@ impl StreamBuffer {
             return false;
         }
         let n = target.tail;
-        // SAFETY: `tail` is within the storage, or 0 with none.
-        let here = unsafe { self.base.add(self.tail) };
-        let in_place = self.end == self.tail
-            && loan.address.0 == here
-            && matches!(
-                (&loan.owner, &self.storage),
-                (Some(LoanOwner::Block(_)), Storage::Block(_))
-                    | (Some(LoanOwner::Vector(_)), Storage::Vector(_))
-            );
-        if in_place {
-            self.end = self.capacity();
-            self.tail += n;
-            self.offered = self.tail;
-            target.storage = Storage::None;
-        } else {
-            let Storage::Loan(loan) = std::mem::replace(&mut target.storage, Storage::None) else {
-                unreachable!("a loan")
-            };
-            self.restore(loan, n);
-        }
+        let in_place = !matches!(loan.owner, Some(LoanOwner::Lease(_))) && self.lent_here(loan);
+        // The target is left empty, without storage, before anything that
+        // may panic, so that it never reaches the loan once it is gone.
+        let Storage::Loan(loan) = std::mem::replace(&mut target.storage, Storage::None) else {
+            unreachable!("a loan")
+        };
         target.base = BytePointer::DANGLING;
         target.tail = 0;
         target.end = 0;
         target.offered = 0;
         target.initialized = 0;
+        if in_place {
+            self.end = self.capacity();
+            self.tail += n;
+            self.offered = self.tail;
+        } else {
+            self.restore(loan, n);
+        }
         true
     }
 }
