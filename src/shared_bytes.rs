@@ -58,7 +58,12 @@ enum Owner {
         frozen: FrozenBuffer,
         capacity: usize,
     },
+    // A vector given as data, all of which is the data, however it is cut
+    // into pieces.
     Vec(Arc<Vec<u8>>),
+    // A vector a stream buffer adopted as its storage, all of whose capacity
+    // a piece keeps alive, as for a heap block.
+    Adopted(Arc<Vec<u8>>),
     // Held only to keep the bytes alive, which are read through the address.
     Slice(#[allow(dead_code)] Arc<[u8]>),
     Foreign(#[allow(dead_code)] Arc<dyn AsRef<[u8]> + Send + Sync>),
@@ -75,6 +80,7 @@ impl Clone for SharedBytes {
                 capacity: *capacity,
             },
             Owner::Vec(vector) => Owner::Vec(Arc::clone(vector)),
+            Owner::Adopted(vector) => Owner::Adopted(Arc::clone(vector)),
             Owner::Slice(slice) => Owner::Slice(Arc::clone(slice)),
             Owner::Foreign(owner) => Owner::Foreign(Arc::clone(owner)),
         };
@@ -95,6 +101,12 @@ impl SharedBytes {
             address: BytePointer(unsafe { NonNull::new_unchecked(bytes.as_ptr().cast_mut()) }),
             length: bytes.len(),
         }
+    }
+
+    /// A copy of `bytes`, in a heap block of its own.
+    #[inline]
+    pub fn copy_from_slice(bytes: &[u8]) -> Self {
+        Self::copy(bytes)
     }
 
     /// Bytes an owner keeps, such as `Bytes`, a `String` or a memory map,
@@ -134,7 +146,19 @@ impl SharedBytes {
         }
     }
 
-    // A copy of `bytes` in a heap block of its own.
+    // A range of a vector a stream buffer was given, which no holder writes
+    // while it is shared.
+    pub(crate) fn from_vector(vector: Arc<Vec<u8>>, address: NonNull<u8>, length: usize) -> Self {
+        Self {
+            owner: Owner::Adopted(vector),
+            address: BytePointer(address),
+            length,
+        }
+    }
+
+    // A copy of `bytes` in a heap block of its own, built where the caller
+    // keeps it rather than moved there.
+    #[inline]
     pub(crate) fn copy(bytes: &[u8]) -> Self {
         let block = Block::allocate(bytes.len());
         let address = block.bytes().0;
@@ -157,6 +181,9 @@ impl SharedBytes {
         let capacity = match &self.owner {
             Owner::Block(block) => block.capacity(),
             Owner::Frozen { capacity, .. } => *capacity,
+            // A buffer's adopted storage, as a block; a vector given as
+            // data is shared in pieces whatever their size.
+            Owner::Adopted(vector) => vector.capacity(),
             _ => return true,
         };
         bounded(self.length, capacity)
@@ -245,7 +272,7 @@ impl SharedBytes {
     /// whose views are immutable.
     pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
         let address = match &mut self.owner {
-            Owner::Vec(vector) => {
+            Owner::Vec(vector) | Owner::Adopted(vector) => {
                 let vector = Arc::get_mut(vector)?;
                 let offset = self.address.0.as_ptr() as usize - vector.as_ptr() as usize;
                 // SAFETY: the range is within the vector, and the pointer
@@ -267,7 +294,7 @@ impl SharedBytes {
     /// Copy the bytes into an owned buffer, or take the vector when nothing
     /// else shares it and these are all its bytes.
     pub fn into_vec(self) -> Vec<u8> {
-        if let Owner::Vec(vector) = &self.owner
+        if let Owner::Vec(vector) | Owner::Adopted(vector) = &self.owner
             && self.address.0.as_ptr().cast_const() == vector.as_ptr()
             && self.length == vector.len()
         {
@@ -291,6 +318,14 @@ pub(crate) fn bounded(n: usize, capacity: usize) -> bool {
 fn pointer(bytes: &[u8]) -> BytePointer {
     BytePointer(NonNull::from(bytes).cast())
 }
+
+// Shared bytes are read only through the address they keep, never through
+// their owner, which is only dropped: an owner's interior mutability, such as
+// a pool slot's cells or a foreign owner's, is never reached, so a panic
+// leaves nothing observable broken. The automatic traits are lost only
+// through those owners' types.
+impl std::panic::UnwindSafe for SharedBytes {}
+impl std::panic::RefUnwindSafe for SharedBytes {}
 
 // SAFETY: every owner keeps the bytes at the address alive and unchanged while
 // any `SharedBytes` holds it, and moving a `SharedBytes` moves only the owner's
