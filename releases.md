@@ -1,5 +1,15 @@
 # Releases
 
+## v0.2.0
+
+**Breaking changes**
+
+- requires base-scheduler 0.7, whose buffer types base-buffer uses and exposes, such as `HeapBufferPool` in `StreamBuffer::with_pool`, so a crate using both moves to base-scheduler 0.7 with it. ([#4](https://github.com/base-rs/base-buffer/pull/4))
+
+**Changes**
+
+- Shrink grown storage lazily, adopt owned vectors, lend to one buffer reused for every read, and share fenced data from a shared borrow, on base-scheduler 0.7. ([#4](https://github.com/base-rs/base-buffer/pull/4))
+
 ## v0.1.0
 
 - Add `StreamBuffer`, a reusable contiguous buffer for a sequential byte source, with owned loans of its room for completion-based reads; `SharedBytes`, bytes shared without copying; and `SharedBytesList`, an ordered list of them for vectored writes. Pooled storage splits base-scheduler's pool leases, so this requires `base-scheduler` 0.6.8.
