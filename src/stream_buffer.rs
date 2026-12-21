@@ -1038,7 +1038,8 @@ impl StreamBuffer {
     /// decoder writing the header a server sends a message with, shares
     /// frame and piece as one with `share`. Returns how many bytes of
     /// `prefix` it wrote, all or none, or `None` when it fenced nothing, in
-    /// which case `share` declines the piece.
+    /// which case `share` declines the piece unless it lies before the end
+    /// of a piece fenced earlier.
     ///
     /// # Panics
     ///
