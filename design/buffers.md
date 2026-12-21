@@ -252,6 +252,10 @@ Noted by the user on 2026-12-16 as a possible later feature, not now: for transp
 
 Proposed on 2026-12-14: the read size and the room reserved are the only settings, and the reviewed buffer's retained room is dropped, since a larger read size keeps larger storage just as well. Recommended.
 
+### Future directions
+
+Recorded on 2026-12-21, as the user's direction for base-http, not changes now. Its ideal pipeline allocates buffers before the server loop, in a pool, hands one buffer from layer to layer, lets a message kept for fan-out own its buffer, and returns the buffer to the pool at the end. Here the gap is that sharing and pooling do not combine. Only heap storage is shared without a copy, since `share` and `take_front`'s sharing decline pool slots, so a piece kept from pooled storage is copied, and shared heap storage goes back to the allocator, never to a pool, when its last holder drops it. The direction: a pooled block whose last holder returns it to its pool, building on base-scheduler's `BufferLease` (`split_to`, `is_unique`, `reclaim`). The interfaces would not change: `StreamBuffer`, `fence`, `share` and `SharedBytes` stay as they are, and only where shared storage comes from and where it goes changes underneath them. base-http's own note is in its body frames design.
+
 ## Open questions
 
 - **Changing data after a pooled completion read.** A completion read into a pool slot's loan, taken while the buffer held data, leaves that data below the lease's range once the loan is restored in place, so the next `data_mut` copies all of the data to other storage. A WebSocket decoder that reads frames with owned reads and unmasks them in place would pay that copy whenever a frame's start arrived in an earlier read. Measure it when the decoder reads through loans; restoring by copy when data precedes the loan, or lending only from an empty buffer, are the alternatives.
