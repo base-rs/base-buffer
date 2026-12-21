@@ -207,3 +207,37 @@ fn the_buffers_are_unwind_safe() {
     both::<base_buffer::StreamBuffer>();
     both::<base_buffer::StreamBufferLoan>();
 }
+
+#[test]
+fn slices_are_copied_one_after_another_into_one_block() {
+    // None, empty ones, one, and many: the bytes in order, in a block of
+    // their own, as `copy_from_slice` copies one, which every clone shares.
+    assert!(SharedBytes::copy_from_slices(&[]).is_empty());
+    assert!(SharedBytes::copy_from_slices(&[&[], &[]]).is_empty());
+    assert_eq!(
+        SharedBytes::copy_from_slices(&[b"one"]),
+        SharedBytes::copy_from_slice(b"one")
+    );
+    let pieces: Vec<Vec<u8>> = (0..64u8)
+        .map(|index| vec![index; usize::from(index % 7)])
+        .collect();
+    let slices: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+    let joined = SharedBytes::copy_from_slices(&slices);
+    assert_eq!(joined, slices.concat()[..]);
+    for slice in &slices {
+        assert!(!joined.as_slice().as_ptr_range().contains(&slice.as_ptr()));
+    }
+    let clone = joined.clone();
+    assert_eq!(clone.as_slice().as_ptr(), joined.as_slice().as_ptr());
+    // A header and a large payload, as a frame is kept.
+    let payload = vec![7u8; 70_000];
+    let frame =
+        SharedBytes::copy_from_slices(&[&[0x82, 127, 0, 0, 0, 0, 0, 1, 0x11, 0x70], &payload]);
+    assert_eq!(frame.len(), 10 + payload.len());
+    assert_eq!(&frame[..2], [0x82, 127]);
+    assert!(frame[10..] == payload[..]);
+    // Owned alone, it is mutable in place, as any copy is.
+    let mut alone = SharedBytes::copy_from_slices(&[b"ab", b"cd"]);
+    alone.as_mut_slice().expect("held alone")[0] = b'x';
+    assert_eq!(alone, b"xbcd"[..]);
+}

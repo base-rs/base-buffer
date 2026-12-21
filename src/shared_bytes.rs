@@ -109,6 +109,45 @@ impl SharedBytes {
         Self::copy(bytes)
     }
 
+    /// A copy of `slices`, one after another, in one heap block of its own,
+    /// as [`copy_from_slice`](Self::copy_from_slice) copies one, so that
+    /// bytes kept together, such as a frame's header and its payload, take
+    /// one allocation rather than a vector to join them and another to share
+    /// it.
+    ///
+    /// ```
+    /// use base_buffer::SharedBytes;
+    ///
+    /// let frame = SharedBytes::copy_from_slices(&[&[0x82, 3], b"abc"]);
+    /// assert_eq!(frame, [0x82, 3, b'a', b'b', b'c'][..]);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If the slices' total length overflows `usize`, or is more than a
+    /// block holds, as `copy_from_slice` panics for one slice too long.
+    pub fn copy_from_slices(slices: &[&[u8]]) -> Self {
+        let length = total_length(slices.iter().map(|slice| slice.len()));
+        let block = Block::allocate(length);
+        let address = block.bytes().0;
+        let mut at = 0;
+        for slice in slices {
+            // SAFETY: the new block holds at least `length` bytes, the sum
+            // of the slices' lengths, which nothing else reaches, and the
+            // slices before this one took `at` of them, so this one fits
+            // after them; a slice cannot overlap a block made here.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    slice.as_ptr(),
+                    address.as_ptr().add(at),
+                    slice.len(),
+                );
+            }
+            at += slice.len();
+        }
+        Self::from_block(block, address, length)
+    }
+
     /// Bytes an owner keeps, such as `Bytes`, a `String` or a memory map,
     /// which every clone shares. The owner's bytes at this call are the ones
     /// shared, whatever it returns later.
@@ -348,6 +387,15 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 
+// The sum of `lengths`, panicking if it overflows, before anything is
+// allocated or copied.
+fn total_length(lengths: impl IntoIterator<Item = usize>) -> usize {
+    lengths
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .expect("total length overflow")
+}
+
 impl From<Vec<u8>> for SharedBytes {
     /// Keep the vector behind an `Arc`, without copying its bytes.
     fn from(bytes: Vec<u8>) -> Self {
@@ -508,5 +556,23 @@ impl fmt::Debug for SharedBytes {
             .debug_tuple("SharedBytes")
             .field(&self.as_slice())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::total_length;
+
+    #[test]
+    fn total_lengths_add_up() {
+        assert_eq!(total_length([]), 0);
+        assert_eq!(total_length([3, 0, 4]), 7);
+        assert_eq!(total_length([usize::MAX - 1, 1]), usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "total length overflow")]
+    fn a_total_length_that_overflows_panics() {
+        total_length([usize::MAX, 1]);
     }
 }
