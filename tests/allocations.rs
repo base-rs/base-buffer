@@ -13,6 +13,7 @@ use base_buffer::{BufferList, SharedBuffer};
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static LIVE: Cell<isize> = const { Cell::new(0) };
 }
 
 // Counts this thread's allocations, so that tests running beside it do not
@@ -23,17 +24,20 @@ struct Counting;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        LIVE.with(|live| live.set(live.get() + layout.size() as isize));
         // SAFETY: the caller's layout, as `GlobalAlloc::alloc` requires.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        LIVE.with(|live| live.set(live.get() + size as isize - layout.size() as isize));
         // SAFETY: the caller's block, as `GlobalAlloc::realloc` requires.
         unsafe { System.realloc(pointer, layout, size) }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        LIVE.with(|live| live.set(live.get() - layout.size() as isize));
         // SAFETY: the caller's block, as `GlobalAlloc::dealloc` requires.
         unsafe { System.dealloc(pointer, layout) }
     }
@@ -126,4 +130,32 @@ fn framing_after_and_between_shared_pieces_allocates_nothing() {
         }),
         0
     );
+}
+
+#[test]
+fn a_list_drained_or_gathered_keeps_room_for_a_few_segments() {
+    // However many segments it once held, a list emptied by taking its front,
+    // gathering it or clearing it keeps its own storage and room for a few
+    // segments, and no more.
+    let chunk = SharedBuffer::from(vec![2u8; 4096]);
+    let live = || LIVE.with(Cell::get);
+    for drain in 0..3 {
+        let before = live();
+        let mut list = BufferList::with_read_size(1024);
+        for _ in 0..1000 {
+            list.extend(b"hd");
+            list.give(chunk.clone());
+        }
+        match drain {
+            0 => while list.take_front(usize::MAX).is_some() {},
+            1 => assert_eq!(list.data_mut().len(), 1000 * (2 + 4096)),
+            _ => {}
+        }
+        list.clear();
+        // The own storage, back to twice its read size at most, the queue's
+        // box and room for a few entries.
+        let kept = live() - before;
+        assert!(kept <= 4096, "{drain}: {kept} bytes kept");
+        drop(list);
+    }
 }

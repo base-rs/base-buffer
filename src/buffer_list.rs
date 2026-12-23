@@ -81,6 +81,17 @@ struct Rest {
     own: usize,
 }
 
+impl Rest {
+    // Keep the empty queue's memory for a few entries, as a cleared list
+    // does, however many it once held.
+    #[inline]
+    fn keep_room(&mut self) {
+        if self.entries.capacity() > KEPT {
+            self.entries.shrink_to(KEPT);
+        }
+    }
+}
+
 enum Entry {
     Shared(SharedBuffer),
     Own(usize),
@@ -236,36 +247,29 @@ impl BufferList {
     }
 
     // Move the own data before or between shared segments into the list,
-    // in order, so that all the own data comes after them.
+    // in order, so that all the own data comes after them, in place in the
+    // queue, which keeps its room.
     #[cold]
     fn settle(&mut self) {
-        let first = self.first.take().expect("shared data after own data");
+        let front = (self.front != 0).then(|| self.own.take_front(self.front));
         let rest = self.rest.get_or_insert_with(Box::default);
-        let entries = std::mem::take(&mut rest.entries);
-        let mut settled = VecDeque::with_capacity(entries.len() + 2);
-        if self.front != 0 {
-            let piece = self.own.take_front(self.front);
-            self.shared += piece.len();
-            settled.push_back(Entry::Shared(piece));
+        for entry in &mut rest.entries {
+            if let Entry::Own(length) = *entry {
+                let piece = self.own.take_front(length);
+                self.shared += piece.len();
+                *entry = Entry::Shared(piece);
+            }
         }
-        settled.push_back(Entry::Shared(first));
-        for entry in entries {
-            settled.push_back(match entry {
-                Entry::Own(length) => {
-                    let piece = self.own.take_front(length);
-                    self.shared += piece.len();
-                    Entry::Shared(piece)
-                }
-                shared => shared,
-            });
+        rest.own = 0;
+        if let Some(front) = front {
+            self.shared += front.len();
+            let first = self
+                .first
+                .replace(front)
+                .expect("shared data after own data");
+            rest.entries.push_front(Entry::Shared(first));
         }
         self.front = 0;
-        rest.own = 0;
-        rest.entries = settled;
-        self.first = match rest.entries.pop_front() {
-            Some(Entry::Shared(first)) => Some(first),
-            _ => unreachable!("a shared segment first"),
-        };
     }
 
     /// The length of the data.
@@ -348,6 +352,7 @@ impl BufferList {
         if let Some(rest) = &mut self.rest {
             rest.entries = entries;
             rest.entries.clear();
+            rest.keep_room();
         }
     }
 
@@ -469,6 +474,9 @@ impl BufferList {
             Some(Entry::Shared(next)) => self.first = Some(next),
             None => {}
         }
+        if rest.entries.is_empty() {
+            rest.keep_room();
+        }
     }
 
     // Drop every shared segment, keeping the queue's memory for a few.
@@ -479,9 +487,7 @@ impl BufferList {
         self.shared = 0;
         if let Some(rest) = &mut self.rest {
             rest.entries.clear();
-            if rest.entries.capacity() > KEPT {
-                rest.entries.shrink_to(KEPT);
-            }
+            rest.keep_room();
             rest.own = 0;
         }
     }
@@ -555,6 +561,9 @@ impl From<Vec<u8>> for BufferList {
 
 impl Extend<SharedBuffer> for BufferList {
     /// Add each segment after the data, as [`push`](BufferList::push) does.
+    /// The inherent [`extend`](BufferList::extend) copies bytes, so call this
+    /// one as `Extend::extend(&mut list, segments)`, or collect segments into
+    /// a list with `FromIterator`.
     fn extend<T: IntoIterator<Item = SharedBuffer>>(&mut self, iterator: T) {
         for data in iterator {
             self.push(data);
@@ -578,6 +587,11 @@ impl<'a> IntoIterator for &'a BufferList {
     }
 }
 
+// `buffer(index)` walks the segments from the front, since own ranges are
+// recorded by length, so preparing every segment's vector costs the square
+// of their count; owned vectored writes of a list, which base-http does not
+// make, are the buffer model's step 3, which decides how own data is handed
+// to them.
 // SAFETY: each segment is a `SharedBuffer`, whose bytes stay where they are
 // while it is held, whatever moves, or a range of the own storage, a heap
 // block, pool slot, vector or loan whose bytes stay where they are when the
