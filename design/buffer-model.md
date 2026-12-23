@@ -53,7 +53,7 @@ Every framing we send or receive is a prefix, a suffix, or both, of a known maxi
 | Ethernet | 14 B, 18 with a VLAN tag | — |
 | virtio-net | 12 B, 10 from a legacy device without mergeable buffers | — |
 
-TCP and the layers below it in base-kernel prefix at most 126 bytes, about DPDK's mbuf headroom; below TCP alone, 66. Above it, an HTTPS response over HTTP/2 needs 14 bytes of prefix and 17 of suffix, and a WebSocket message over HTTP/1 at most 10 bytes of prefix from a server.
+TCP and the layers below it in base-kernel prefix at most 126 bytes, about DPDK's mbuf headroom, since base-kernel sends IPv4 without options and has no VLAN tagging; below TCP alone, 66. Above it, an HTTPS response over HTTP/2 needs 14 bytes of prefix and 17 of suffix, and a WebSocket message over HTTP/1 at most 10 bytes of prefix from a server.
 
 ### An ordered list of segments
 
@@ -109,7 +109,7 @@ The buffer types are primitives that base-scheduler and base-kernel expose, so t
 
 ### Layering and dependencies
 
-Today base-buffer depends on base-scheduler, for `HeapBufferPool`, `BufferLease`, `FrozenBuffer` and the `IoBuf` traits. base-kernel is split: its root crate runs on Hermit's standard library and depends on base-scheduler's `portable-native` branch, for the selector that serves the scheduler's capabilities; `base-kernel-net`, the TCP/IP stack, and `base-kernel-system`, the drivers, are `#![no_std]` with `alloc`, and depend on neither. `base-kernel-net` already has its own owned-bytes type, `tcp::Owner = Box<dyn Output>`, an allocation and a vtable for each submission, because it cannot name `IoBuf`. For buffers to reach the drivers, the primitives must sit below all of these.
+Today base-buffer depends on base-scheduler, for `HeapBufferPool`, `BufferLease`, `FrozenBuffer`, `BufferSlice` and the `IoBuf` traits. base-kernel is split: its root crate runs on Hermit's standard library and depends on base-scheduler's `portable-native` branch, for the selector that serves the scheduler's capabilities; `base-kernel-net`, the TCP/IP stack, `base-kernel-system`, the drivers, and `base-kernel-gvnic`, gVNIC's queues, are `#![no_std]` with `alloc`, and depend on neither. `base-kernel-net` already has its own owned-bytes type, `tcp::Owner = Box<dyn Output>`, an allocation and a vtable for each submission, because it cannot name `IoBuf`. For buffers to reach the drivers, the primitives must sit below all of these.
 
 - **(a) Move the types into base-scheduler.** One crate for storage and I/O. But base-scheduler is `std`, with `std::io`, threads and `event-listener`, so the `no_std` stack and drivers still could not use them without making base-scheduler's core `no_std`, a large change; and it reverses the 2026-12-14 decision that buffer policy stays out of the scheduler.
 - **(b) Invert: base-buffer becomes the bottom crate.** base-buffer holds `OwnedBuffer`, `SharedBuffer`, `BufferList`, the provider trait, and the owned-I/O traits, `IoBuf`, `IoBufMut`, `IoBufSequence` and `IoBufSequenceMut`, moved from base-scheduler, which re-exports them; base-scheduler, `base-kernel-net`, `base-kernel-system` and base-http all depend on it. base-scheduler's pools implement the provider trait, and its leases and frozen views become storage kinds of the one type. The trade-offs: both crates break in one coordinated round; the safety contract for owned I/O moves to the crate that implements it for most types, which is where its reviewers already look; base-scheduler's releases follow base-buffer's rather than the reverse, as tightly coupled as today.
@@ -186,7 +186,7 @@ base-scheduler's owned-I/O traits already provide what the target needs above th
 
 The protocol-facing interfaces, `OwnedBuffer`, `SharedBuffer`, `BufferList`, the provider's `allocate(n)` with its declared room, and above them the body traits, the WebSocket decoder's `Input`, `Message<'a>` and `into_owned`, are fixed by the [order](#order)'s first three steps. Every later stage, below, changes what a provider declares and where storage comes from, beneath them. The order's steps 2, 4 and 5 implement these stages.
 
-1. **The bottom crate.** base-buffer becomes `no_std` with the types and the owned-I/O traits; base-scheduler depends on it and re-exports the traits; its pool implements the provider; `StreamBuffer`, `SharedBytes` and `SharedBytesList` map onto the new types. Linux sockets, readiness and io_uring alike, declare no room: protocols frame in their own segments, and a vectored write sends the list.
+1. **The bottom crate.** base-buffer becomes `no_std` with the types and the owned-I/O traits; base-scheduler depends on it and re-exports the traits; its pool implements the provider. Once reserves arrive, Linux sockets, readiness and io_uring alike, declare no room: protocols frame in their own segments, and a vectored write sends the list.
 2. **io_uring storage kinds.** Registered pools as a provider for fixed-buffer operations, and multishot receives handing up provided buffers as scarce `OwnedBuffer`s, the user-space rehearsal of driver receive buffers and the scarcity rule. Zero-copy send stays opt-in, per measurement.
 3. **base-kernel TCP holds segments.** The send queue retains owned output until acknowledged, replacing `Box<dyn Output>` and the deque's copy of it, and borrowed writes copy once into provider segments; transmission still copies into DMA buffers. Owned writes then copy once in-kernel instead of twice.
 4. **Drivers take and give segments.** `buffer(n)` with the device's room, `send(BufferList)` with chained descriptors on virtio-net, and receive leases with ring refill. Owned writes copy nothing in-kernel, borrowed writes once; owned reads copy nothing, borrowed reads once.
@@ -268,6 +268,8 @@ impl BufferList {
     pub fn give(&mut self, data: impl Into<SharedBuffer>);   // a shared segment after the data
     pub fn extend(&mut self, bytes: &[u8]);                   // copied into the writer's own data
     pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8]; // room after the writer's own data at the end
+    pub fn filled(&mut self, n: usize);
+    pub fn data(&self) -> &[u8];                              // the front segment
     pub fn len(&self) -> usize;
     pub fn segments(&self) -> impl DoubleEndedIterator<Item = &[u8]>;
     #[cfg(feature = "std")]
@@ -288,7 +290,7 @@ pub trait SocketStreamWriter {
 
 Measured (claims 1b and 1c): own data as a range of the writer's storage, not a `Segment::Owned` entry, sends a header before a shared payload at one piece's cost, and the model's list of an owned-or-shared enum ran about 20 instructions a send above base-buffer 0.2.0's, attributed to the enum and the model base-buffer's other changes, not isolated further. So a writer's own data in a list is ranges. `Segment::Owned` appears where storage is someone else's to give: in a list a transport hands up, whose received segments are owned, and in a list handed to owned I/O.
 
-`StreamBuffer` keeps its interface, built on an `OwnedBuffer`: reads fill its tailroom, parsers consume its window, `take_front` returns a `SharedBuffer`, a loan is an `OwnedBuffer` of its room, and `fence` and `share` share from a shared borrow as they do now. A protocol layer composes reserves once per connection, `transport.reserve().above(5, 17, 16 * 1024)` for TLS, then its own framing, and allocates every outgoing unit from the provider with that reserve.
+`StreamBuffer` keeps its interface, but for `with_pool`, which becomes `with_provider`, built on an `OwnedBuffer`: reads fill its tailroom, parsers consume its window, `take_front` returns a `SharedBuffer`, a loan is an `OwnedBuffer` of its room, and `fence` and `share` share from a shared borrow as they do now. A protocol layer composes reserves once per connection, `transport.reserve().above(5, 17, 16 * 1024)` for TLS, then its own framing, and allocates every outgoing unit from the provider with that reserve.
 
 ## Names
 
@@ -298,7 +300,7 @@ Decided by the user on 2026-12-23, as the user proposed them: `OwnedBuffer` for 
 
 - **"Buffer"** is a segment of bytes with an owner: `OwnedBuffer`, `SharedBuffer`, `StreamBuffer`, and `BufferList` for a list of them. `IoBuf` and its relatives stay as the traits naming the owned-I/O contract.
 - **"Lease"** is a claim on a pool's slot, unique or shared: base-scheduler's storage, which most code no longer names once it sits behind `OwnedBuffer` and `SharedBuffer`.
-- **"Bytes"** goes, as a type name: `SharedBytes` is `SharedBuffer`.
+- **"Bytes"** goes, as a type name in base-buffer and base-scheduler: `SharedBytes` is `SharedBuffer`. The WebSocket decoder's borrowed `Bytes<'a>` stays.
 - **"Provider"** is a source of segments; **"Reserve"** the room a provider declares.
 
 ### Mapping from today's types
@@ -327,7 +329,7 @@ base-buffer, at the bottom, owns the segment types, the list, the provider trait
 
 ### What maps onto the model unchanged
 
-Several interfaces already hide the implementation, as decided on 2026-12-21 for the WebSocket decoder ("the best interface does what it says, efficiently, and hides the implementation"), so they carry over unchanged: the decoder's `Input`, borrowed `Message<'a>` with `Bytes<'a>` and `Text<'a>`, `into_owned` returning an `OwnedMessage`, `session::read` and `write_message`; base-buffer's `StreamBuffer`, `fence`, `fence_floor` and `share`. `BodyBuffer`'s methods, `give`, `extend`, `spare_up_to` and `filled`, `data`, `segments`, `advance` and `take_front`, carry over as `BufferList`'s. Only the names change: `SharedBytes` becomes `SharedBuffer` and `BodyBuffer` becomes `BufferList` wherever they appear in a signature.
+Several interfaces already hide the implementation, as decided on 2026-12-21 for the WebSocket decoder ("the best interface does what it says, efficiently, and hides the implementation"), so they carry over unchanged: the decoder's `Input`, borrowed `Message<'a>` with `Bytes<'a>` and `Text<'a>`, `into_owned` returning an `OwnedMessage`, `session::read` and `write_message`; base-buffer's `StreamBuffer`, `fence`, `fence_floor` and `share`. `BodyBuffer`'s methods, `give`, `extend`, `spare_up_to` and `filled`, `data`, `segments`, `advance` and `take_front`, carry over as `BufferList`'s. Only the names change: `SharedBytes` becomes `SharedBuffer` and `BodyBuffer` becomes `BufferList` wherever they appear in a signature, and `with_pool` becomes `with_provider`, on `StreamBuffer` and `BufferList`, in step 2.
 
 ### Replacing the WebSocket header machinery
 
@@ -337,7 +339,7 @@ Several interfaces already hide the implementation, as decided on 2026-12-21 for
 - the block of header and first 1025 bytes kept apart for a reassembled or adopted message, built on its first send, with `OwnedMessage`'s `apart` cell;
 - the framed copy of an application's own message with its header.
 
-With the writer's own data kept as a range in front of the given payload, they are not needed. Measured on hana ([claims 1, 1b and 1c](#measurements-of-the-design)), a header written for each connection then costs what one piece does, gathered: −12% to +3% against #130's one piece, none apart and slower. It is 39–45% below #130's block and rest, and within −6% to +11% of one piece through base-http1's writer. Bodies and session show no regression. As first prototyped, a counted owned segment split off the own data, it cost 35–57% more than one piece on hana; a local profile put about 50 cycles a send in the count and 30 for the split into a list entry, not the second slice.
+With the writer's own data kept as a range in front of the given payload, they are not needed. Measured on hana in claim 1c ([below](#measurements-of-the-design)), with the body buffer on base-buffer 0.2.0's list, `at0`, a header written for each connection then costs what one piece does, gathered: −12% to +3% against #130's one piece, none apart and slower. It is 39–45% below #130's block and rest, and within −6% to +11% of one piece through base-http1's writer. Bodies and session show no regression. As first prototyped, a counted owned segment split off the own data, it cost 35–57% more than one piece on hana; a local profile put about 50 cycles a send in the count and 30 for the split into a list entry, not the second slice.
 
 base-http 0.5 shipped with #130's machinery and `BodyBuffer` as on its main. The held branch `own-data-in-front` removes the machinery ([below](#order), step 1).
 
@@ -392,14 +394,14 @@ Recorded data the design leans on; causes are stated only where they were isolat
 - **Block header size.** A 16-byte block header cost 10% on copied kilobytes against 8 bytes after the bytes, attributed to crossing glibc's 1,032-byte per-thread cache size ([buffers design](buffers.md#measurements)): the reason the storage kind lives in the handle, not the block.
 - **Fan-out.** A WebSocket message of 64 KiB or 1 MiB sent to 1, 16 or 256 connections as one piece costs 46–51 ns a connection with no allocation, against 1.5–3.2 µs and 420 µs encoding and copying it for each, recorded in base-http's `benchmarks/websocket/results/owned-20261221`, from #130. In `benchmarks/websocket/results/built-20261222`, a message the server built takes 46–49 ns a connection and a decoded one kept with its header 44–50 ns; a reassembled message takes 45–48 ns at 2049 bytes, sent whole in its block, and 75–79 ns from 2050 bytes, sent as block and rest, neither allocating, the difference not isolated. Before the header machinery, giving the header and an owned payload cost an allocation per connection, 30 ns of 44, as body-frames.md records in its decision "One message, kept with `into_owned`", without a separate results directory. On hana on 2026-12-22, in base-http's model worktree's `benchmarks/websocket/results/model-20261222` (`claim1-summary.md`), a header written for each connection before the shared payload, as two segments, took 67–76 ns a connection in the aligned build, against 46–53 ns for #130's one piece and 76–83 ns for its block and rest, with no allocation; [claim 1](#measurements-of-the-design) has the detail.
 - **Borrowed and owned.** With a payload able to own, reading a message through `event` took 194 instructions against 160 when it was `Copy`, measured locally and recorded in body-frames.md; on hana, small messages read borrowed after `decode_message` took 18.3 ns against 13.3 for 16 bytes, 38% more (`owned-20261221`). A fenced token carried in the borrowed message grew `Bytes` from 24 to 48 bytes and made reading 16 bytes 46% slower, 19.0 ns against 13.0, recorded in body-frames.md's "Not taken: a fenced token".
-- **One block for header and payload.** Keeping a decoded 16 KiB message the input did not share takes 2.0 allocations against 1.0, 320–470 instructions more and 1–5% more time, since #130's framed copy joins header and payload in a vector kept behind an `Arc`. base-http's body frames design records it, under "Messages an application builds, sent as one piece", as a known cost on base-buffer 0.2.0 that this design removes. One block for both, `SharedBytes::copy_from_slices` in base-buffer #7, closed unmerged, took it back to 1.0 allocations, measured on hana on 2026-12-22 and recorded in the buffers design on base-buffer's `copy-from-slices` branch.
+- **One block for header and payload.** Keeping a decoded 16 KiB message the input did not share takes 2.0 allocations against 1.0, 320–470 instructions more and 1–5% more time, since #130's framed copy joins header and payload in a vector kept behind an `Arc`. base-http's body frames design records it, under "Messages an application builds, sent as one piece", as a known cost on base-buffer 0.2.0 that this design removes. One block for both, `SharedBytes::copy_from_slices` in base-buffer #7, closed unmerged, took it back to 1.0 allocations, measured on hana on 2026-12-22 and recorded in the buffers design on base-buffer's local `copy-from-slices` branch, kept in `~/Developer/base-rs/base-buffer`.
 - **Zero-copy and registered sends.** In base-scheduler's [`benchmarks/buffers/pipeline.md`](https://github.com/base-rs/base-scheduler/blob/main/benchmarks/buffers/pipeline.md), io_uring's fixed zero-copy send against ordinary sends over a physical network, one connection, stop and wait, gave median throughput ratios of 1.004 at 64 KiB and 0.989 at 128 KiB, and no repeatable CPU saving, the CPU variation unexplained. In [`registered.md`](https://github.com/base-rs/base-scheduler/blob/main/benchmarks/buffers/registered.md), fixed registered buffers improved direct writes by 33–36% at 64 KiB with one operation in flight, gave no gain at depth 16, and slowed the cached-file and large TCP cases. Neither establishes a general result; both say zero copy is a choice, not a rule.
 
 ### Measurements of the design
 
 Planned before the design was committed to, with targets the user agreed on 2026-12-22, and run on 2026-12-22 and 23 on hana, an Intel Xeon E3-1240 v6. The prototype exists only to settle the design: local worktrees and branches, unsigned local commits, no pull requests or releases, kept in place where the results live.
 
-- **base-buffer**, worktree `~/Developer/base-rs/base-buffer-model`, branch `buffer-model-proto`, from `e82bc84`, the published 0.2.0's code. It has owned segments in `SharedBytesList` as a `Segment::{Owned, Shared}`, with `StreamBuffer::split_owned`, `OwnedBuffer::with_room` and `prepend`, and `contiguous(n)`. `--cfg list_two_inline` keeps two segments inline, and `--cfg owned_uncounted` drops the count, for measurement only. The storage-kind enum is on its own branch, `buffer-model-kind`, in `~/Developer/base-rs/base-buffer-kind`, against `buffer-model-kind-base`.
+- **base-buffer**, worktree `~/Developer/base-rs/base-buffer-model`, branch `buffer-model-proto`, from `e82bc84`, the published 0.2.0's code. It has owned segments in `SharedBytesList` as a `Segment::{Owned, Shared}`, with `StreamBuffer::split_owned`, `OwnedBuffer::with_room` and `prepend`, `SharedBytesList::push_owned_front`, and `contiguous(n)`. `--cfg list_two_inline` keeps two segments inline, and `--cfg owned_uncounted` drops the count, for measurement only. The storage-kind enum is on its own branch, `buffer-model-kind`, in `~/Developer/base-rs/base-buffer-kind`, against `buffer-model-kind-base`.
 - **base-http**, worktree `~/Developer/base-rs/base-http-model`, branch `buffer-model-proto`, from #130's head at `d9dea7c8`.
   - `BodyBuffer` keeps own data before a given piece as an owned segment.
   - The features `model-send` and `model-prepend` change how `session::write_message` sends an owned message.
@@ -457,7 +459,7 @@ At 16 connections, aligned, gathered, nanoseconds a connection, median [min–ma
 
 For adopted messages, which #130 sends as block and rest, the figures were `r20` 44.5 ns and 238 cycles, `m2` 39.4 ns and 210 cycles, `m2u` 30.4 ns and 162 cycles, and `at` 28.9 ns and 154 cycles.
 
-So the count costs about 50 cycles a send: the increment, the decrement on drop and the uniqueness check on clear. Splitting the own data into a list entry costs about 30 more: building the handle, matching its enum when gathering and dropping it, and the split's state. Copying the header and the second slice cost nothing net. `at` is a body buffer change only, base-http's `buffer-model-at` branch, which passes base-http's 82 test binaries; it changes no interface. Recorded locally only, not in a results directory.
+So the count costs about 50 cycles a send: the increment, the decrement on drop and the uniqueness check on clear. Splitting the own data into a list entry costs about 30 more: building the handle, matching its enum when gathering and dropping it, and the split's state. Copying the header and the second slice cost nothing net. `at` is base-http's `buffer-model-at` branch, which passes base-http's 82 test binaries: a body buffer change, on the prototype base-buffer, using its one added list method, `push_owned_front`. `at0` is the same change on base-buffer 0.2.0, a body buffer change alone with no interface change. Recorded locally only, not in a results directory.
 
 **Claim 1b, results on hana, 2026-12-22.** `at`, `m2`, `m2u` and `r20`, run from 17:36 to 18:10 under the same protocol. Recorded in base-http's `base-http-model-at` worktree (branch `buffer-model-at`) under `benchmarks/websocket/results/second-segment-20261222`, with the summary in `claim1b-summary.md`. Over every case from 2049 bytes, to 1, 16 and 256 connections:
 
@@ -486,7 +488,7 @@ At 64 KiB to 16 connections, aligned, gathered, the one piece took 48.2 ns, `at`
 
 **The `at0`-style change built and held, 2026-12-22 and 23.** Built on base-http's main after #130 as branch `own-data-in-front`, reviewed, and measured on hana as run 23, from 22:36 to 00:39 under the lock, with falcon stopped and `falcon: active` afterwards; results on that branch under `benchmarks/websocket/results/own-front-20261223`. Against #130's merged head in the same run:
 - **Fan-out over 1 KiB:** no allocation for any connection. Gathered, 10–51% less; through base-http1's writer, 1–28% less; none slower.
-- **Bodies and session:** bodies overlap in all 120 cases, and aligned session cases are within −5.3% to +1.9%.
+- **Bodies and session:** bodies overlap in all 120 cases. Aligned session cases are within −5.3% to +1.9%, none apart and slower. By default, `decode_messages` on fragmented text of 16 bytes to 1 KiB took 0.8–3.9% more than #130's, and text kept at 125 bytes 2.3% more, both apart; the rest overlapped or were faster.
 - **Small sends:** gathered, of 1 KiB or less, 2–13% more, apart in 56 of 72 cases. The branch's review attributed much of this to the change taking `BodyBuffer` from 256 to 264 bytes, reproduced by adding an unused 8-byte field to #130's; that finding is not recorded in the results.
 - **Batching:** counted by review, not measured, a second large message batched into one buffer took 3 allocations, and each after it 2, where #130 took none, as the branch's body frames design records.
 - **Correctness:** reported by the branch's review as passing the full bar, both fuzz targets and Miri under both aliasing models; not recorded in the results.
@@ -510,11 +512,11 @@ Segments with headroom and tailroom, a list of them, providers declaring room fr
 
 ### base-buffer as the bottom crate
 
-Option (b) of [layering](#layering-and-dependencies): base-buffer becomes `no_std` with `alloc`, holds the segment types, the list, the provider trait and the owned-I/O traits moved in from base-scheduler, and base-scheduler, base-kernel and base-http depend on it. Moving the types into base-scheduler would need its core made `no_std`; keeping only the traits low would leave a conversion at every boundary, as base-kernel's `Box<dyn Output>` does today. This supersedes two records in the [buffers design](buffers.md): the 2026-12-14 decision that base-buffer is a crate above base-scheduler, which it depends on, and its Compatibility section's statement that base-scheduler's types are part of base-buffer's interface; both stand until step 2.
+Option (b) of [layering](#layering-and-dependencies): base-buffer becomes `no_std` with `alloc`, holds the segment types, the list, the provider trait and the owned-I/O traits moved in from base-scheduler, and base-scheduler, base-kernel and base-http depend on it. Moving the types into base-scheduler would need its core made `no_std`; keeping only the traits low would leave a conversion at every boundary, as base-kernel's `Box<dyn Output>` does today.
 
 ### Names, and when they change
 
-`OwnedBuffer`, `SharedBuffer` and `BufferList`; `SharedBytes` becomes `SharedBuffer`, `SharedBytesList` `BufferList`, and base-scheduler's `FrozenBuffer` becomes `SharedLease` in the round that moves the traits, when base-scheduler breaks anyway. The renames come with step 1's breaking releases: base-http 0.5 shipped on base-buffer 0.2's names, before a renames-only base-buffer 0.3 was made.
+`OwnedBuffer`, `SharedBuffer` and `BufferList`; `SharedBytes` becomes `SharedBuffer`, `SharedBytesList` `BufferList`, and base-scheduler's `FrozenBuffer` becomes `SharedLease` in the round that moves the traits, when base-scheduler breaks anyway. The renames come with step 1's breaking releases: base-http 0.5 shipped on base-buffer 0.2's names, without a renames-only base-buffer 0.3.
 
 ### `BodyBuffer` is `BufferList`
 
@@ -532,13 +534,24 @@ The reader's policy type, read size, shrinking, share-or-copy and fence, over an
 
 The five steps [above](#order), each with its performance targets agreed with the user before it begins, step 1 following base-http 0.5, released on 2026-12-23, picking up the held branch `own-data-in-front`.
 
+### What this supersedes in the buffers design
+
+These [buffers design](buffers.md) records stand until the step that implements this design's replacement for them, which then revises them:
+
+- **"Scheduler primitives stay unopinionated"** (2026-12-14): base-scheduler adds no buffer type or trait method. Buffer policy stays out of the scheduler, but the owned-I/O traits move out of it in step 2, and its stream writers gain `reserve`, a provided method declaring none by default, in step 3.
+- **"A separate crate, base-buffer"** (2026-12-14): base-buffer sits above base-scheduler and depends on it. It becomes the bottom crate in step 2.
+- **"Names"** (2026-12-13, kept): `SharedBytes` and `SharedBytesList`. These become `SharedBuffer` and `BufferList` in step 1.
+- **"A contiguous stream buffer and a list of shared bytes"** (2026-12-14): the list gathers shared bytes only. From step 1 it also holds the writer's own data as ranges of its storage.
+- **"The pooled interface"** (2026-12-13): kernel-chosen buffers arrive as `SharedBytes` through a list without a copy. From step 4 they arrive as scarce `OwnedBuffer`s, copied when kept beyond the call.
+- **Compatibility**: base-scheduler's types are part of base-buffer's interface, and `with_pool` takes base-scheduler's pool. From step 2 base-scheduler depends on base-buffer, and `with_provider` takes any provider.
+
 ### `prepend` without room returns `None`
 
 The layer then pushes a segment of its own before the window. Declared room makes it rare, and the fallback is always correct, where Linux's `skb_under_panic` would end the program.
 
 ### Storage kinds as an enum in the handle with a provider table
 
-Heap blocks match inline, keeping their 8-byte header after the bytes; pool, registered, provided and device storage share one variant holding the provider's state, a slot index and a `&'static` table of `retain`, `release`, `capacity` and `class`. Measured: `as_slice` and deref compile to the same instructions as 0.2.0's, `SharedBuffer` shrinks from 64 to 48 bytes, and clone and drop are faster.
+Heap blocks match inline, keeping their 8-byte header after the bytes; pool, registered, provided and device storage share one variant holding the provider's state, a slot index and a `&'static` table of `retain`, `release`, `capacity` and `class`. Measured: `as_slice` and deref compile to the same instructions as 0.2.0's, the prototype's `SharedBytes` shrinks from 64 to 48 bytes, and clone and drop are faster.
 
 ### The scarcity rule
 
@@ -573,7 +586,7 @@ The buffer types and their providers across base-buffer, base-scheduler's pools,
 How a reviewer assesses each step against this design:
 
 - **Stable storage.** Inspect that `OwnedBuffer`, `SharedBuffer` and `BufferList` implement `IoBufMut`, `IoBuf` and `IoBufSequence` with no inline bytes; compile-fail tests keep inline arrays out, as base-scheduler's `IoBufSequence` doctest does; Miri with both aliasing models covers moving handles during owned operations and dropping them after a backend retires.
-- **Dependencies.** base-buffer builds with `--no-default-features` for a `no_std` target; `base-kernel-net` and `base-kernel-system` depend on it and on nothing of base-scheduler's; the protocol crates name no driver or scheduler storage type.
+- **Dependencies.** base-buffer builds with `--no-default-features` for a `no_std` target; `base-kernel-net`, `base-kernel-system` and `base-kernel-gvnic` depend on it and on nothing of base-scheduler's; the protocol crates name no driver or scheduler storage type.
 - **Copies counted.** Allocation and copy counters per layer, in base-http's WebSocket session benchmark and in base-kernel: a fan-out send allocates nothing per connection and copies at most a header; at each base-kernel stage, owned and borrowed writes and reads copy in-kernel as many times as that stage states.
 - **Room declared.** A test stacks reserves for HTTP/1 chunked over TLS over base-kernel's TCP and checks that a protocol's `allocate(n)` yields a segment every layer frames in place, with no list segment added.
 - **Scarcity.** A test keeps received messages from a scarce provider and checks that they are copied and the ring refills; one from heap storage, that it is shared.
