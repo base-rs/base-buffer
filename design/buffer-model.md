@@ -23,7 +23,7 @@ In plain terms: a buffer is an onion. A segment is a block of storage with a win
 
 The goal for a payload of n bytes is that each byte is written once, where it is produced, and read once, by the device, with every layer's framing added around it. Three paths reach the wire, in order of preference:
 
-1. **Headroom.** The transport hands out a segment with room reserved before and after the window. The payload is produced straight into it, by a serializer, a read from a file, or decryption; each layer then prepends its header into the headroom and appends its trailer into the tailroom, in place, and the segment goes to the device as one descriptor. This is Linux's socket buffer, reserved with `skb_reserve` and grown with `skb_push` and `skb_put`, and DPDK's mbuf with its 128-byte default headroom. base-kernel's `Transmitter::send(write)` approximates it: the driver hands the writer a 2 KiB DMA buffer with the virtio-net header, 12 bytes, or 10 on a legacy device without mergeable buffers, already reserved before it, and TCP writes its headers and the payload after that. What it lacks is the payload produced there: TCP copies it in from its send buffer.
+1. **Headroom.** The transport hands out a segment with room reserved before and after the window. The payload is produced straight into it, by a serializer, a read from a file, or decryption; each layer then prepends its header into the headroom and appends its trailer into the tailroom, in place, and the segment goes to the device as one descriptor. This is Linux's socket buffer, reserved with `skb_reserve` and grown with `skb_push` and `skb_put`, and DPDK's mbuf with its 128-byte default headroom. base-kernel's `Transmitter::send(write)` approximates it: the driver hands the writer a 2 KiB DMA buffer with the virtio-net header, 12 bytes, or 10 on a legacy device without mergeable buffers, already reserved before it, and TCP's writer writes the Ethernet, IP and TCP headers and the payload after that. What it lacks is the payload produced there: TCP copies it in from its send buffer.
 2. **Scatter-gather.** The payload already exists elsewhere: one message fanned out to many connections, a cached response, file pages. It goes out as a small header segment followed by a reference to the payload, in a descriptor chain: virtio's chained descriptors, Linux's `MSG_ZEROCOPY`, io_uring's `IORING_OP_SEND_ZC`. For TCP the payload must be retained until the peer acknowledges it, since it may be sent again, which is why owned, refcounted segments, base-scheduler's `IoBuf` contract, matter: the transport holds a reference, and the application never learns when the bytes stop being needed except by the reference being dropped.
 3. **The slow path.** Slices are copied into one contiguous buffer, and that buffer is copied again into the network buffer. It is always correct and sometimes the fastest for small data.
 
@@ -117,7 +117,7 @@ Today base-buffer depends on base-scheduler, for `HeapBufferPool`, `BufferLease`
 
 Decided: (b). What it requires of base-buffer:
 
-- **`#![no_std]` with `alloc`,** and a `std` feature, on by default, for what only `std` has: `IoSlice`, in `IoBufSequence::io_slices` and the list's `fill_io_slices`, and `catch_unwind` in tests. `UnwindSafe` and `RefUnwindSafe` are in `core`.
+- **`#![no_std]` with `alloc`,** and a `std` feature, on by default, for what only `std` has: `IoSlice` and `IoSliceMut`, in `IoBufSequence::io_slices`, `IoBufSequenceMut::io_slices_mut` and the list's `fill_io_slices`, and `catch_unwind` in tests. `UnwindSafe` and `RefUnwindSafe` are in `core`.
 - **Atomics from `core` only.** The block's 32-bit count is already a `core` atomic; `Arc` comes from `alloc`; no `std::sync::Mutex` or thread-local storage. Aborting on a count overflow, today `std::process::abort`, needs a `no_std` substitute.
 - **Allocation through a provider,** not only the global allocator. In base-kernel the heap is identity-mapped RAM without an IOMMU, so a heap block is already device-visible and physically contiguous; but receive rings need fixed sets of buffers returned to their ring, and other platforms, an IOMMU, a confidential VM's shared pages, need memory a driver chose. Heap blocks stay the default provider.
 - **No scheduler types in its interface.** `StreamBuffer::with_pool(HeapBufferPool)` becomes `with_provider(impl Provider)`, as base-buffer's Compatibility section anticipates in accepting any source of blocks.
@@ -272,7 +272,7 @@ impl BufferList {
     pub fn filled(&mut self, n: usize);
     pub fn data(&self) -> &[u8];                              // the front segment
     pub fn len(&self) -> usize;
-    pub fn segments(&self) -> impl DoubleEndedIterator<Item = &[u8]>;
+    pub fn segments(&self) -> impl Iterator<Item = &[u8]>;
     #[cfg(feature = "std")]
     pub fn fill_io_slices<'a>(&'a self, slices: &mut [IoSlice<'a>]) -> usize;
     pub fn advance(&mut self, n: usize);       // drops what it passes: a write's progress, an acknowledgement
@@ -306,21 +306,21 @@ Decided by the user on 2026-12-23, as the user proposed them: `OwnedBuffer` for 
 
 ### Mapping from today's types
 
-| Today | Crate | Under the model |
-| --- | --- | --- |
-| `StreamBuffer` | base-buffer | `StreamBuffer`, the reader's buffer with its sizing, shrinking, share-or-copy and fence policy, over an `OwnedBuffer` |
-| `StreamBufferLoan` | base-buffer | an `OwnedBuffer`: the room, an empty window with tailroom |
-| `SharedBytes` | base-buffer | `SharedBuffer` |
-| `SharedBytesList` | base-buffer | `BufferList`, with the writer's own data as ranges of its storage |
-| `IoBuf`, `IoBufMut`, `IoBufSequence`, `IoBufSequenceMut` | base-scheduler | the same traits, moved to base-buffer and re-exported by base-scheduler |
-| `BufferLease` | base-scheduler | a pool slot's unique claim, the storage behind a pooled `OwnedBuffer`; `split_to`, `is_unique` and `reclaim` serve it |
-| `FrozenBuffer` | base-scheduler | a pool slot's shared claim, the storage behind a pooled `SharedBuffer`; renamed `SharedLease` in the round that moves the owned-I/O traits |
-| `BufferSlice<B>` | base-scheduler | stays, the generic owned range of any `IoBuf`; base-buffer's types narrow their own windows |
-| `ReceiveBuffer` (`truncate`, `freeze`) | base-scheduler | `OwnedBuffer::trim` and `share`; a pool's receive buffer is an `OwnedBuffer` |
-| `BufferPool`, `HeapBufferPool` | base-scheduler | a `Provider`, bounded; `HeapBufferPool` keeps its name |
-| `IoBuffers` | base-scheduler | stays, prepared vectors over any sequence, a `BufferList` among them |
-| `tcp::Owner = Box<dyn Output>` | base-kernel-net | `Segment` |
-| `BodyBuffer { given, own }` | base-http | `BufferList` itself, in base-buffer, which the body traits name directly ([below](#bodybuffer-moves-into-base-buffer)) |
+| Today | Crate | Under the model | Step |
+| --- | --- | --- | --- |
+| `StreamBuffer` | base-buffer | `StreamBuffer`, the reader's buffer with its sizing, shrinking, share-or-copy and fence policy, over an `OwnedBuffer` | 3 |
+| `StreamBufferLoan` | base-buffer | an `OwnedBuffer`: the room, an empty window with tailroom | 3 |
+| `SharedBytes` | base-buffer | `SharedBuffer` | 1, renamed; 3, its owners as storage kinds |
+| `SharedBytesList` | base-buffer | `BufferList`, with the writer's own data as ranges of its storage | 1 |
+| `IoBuf`, `IoBufMut`, `IoBufSequence`, `IoBufSequenceMut` | base-scheduler | the same traits, moved to base-buffer and re-exported by base-scheduler | 2 |
+| `BufferLease` | base-scheduler | a pool slot's unique claim, the storage behind a pooled `OwnedBuffer`; `split_to`, `is_unique` and `reclaim` serve it | 3 |
+| `FrozenBuffer` | base-scheduler | a pool slot's shared claim, the storage behind a pooled `SharedBuffer`; renamed `SharedLease` in the round that moves the owned-I/O traits | 2, renamed; 3, behind `SharedBuffer` |
+| `BufferSlice<B>` | base-scheduler | stays, the generic owned range of any `IoBuf`; base-buffer's types narrow their own windows | none |
+| `ReceiveBuffer` (`truncate`, `freeze`) | base-scheduler | `OwnedBuffer::trim` and `share`; a pool's receive buffer is an `OwnedBuffer` | 3; 4 for io_uring's receives |
+| `BufferPool`, `HeapBufferPool` | base-scheduler | a `Provider`, bounded; `HeapBufferPool` keeps its name | 2 |
+| `IoBuffers` | base-scheduler | stays, prepared vectors over any sequence, a `BufferList` among them | none |
+| `tcp::Owner = Box<dyn Output>` | base-kernel-net | `Segment` | 5 |
+| `BodyBuffer { given, own }` | base-http | `BufferList` itself, in base-buffer, which the body traits name directly ([below](#bodybuffer-moves-into-base-buffer)) | 1 |
 
 ### Which crate owns which
 
@@ -353,14 +353,14 @@ Decided by the user on 2026-12-23: `BodyBuffer` leaves base-http and becomes bas
 - **It stayed in base-http by history.** It was designed there as `Frame` on 2026-12-09, before base-buffer existed, and remained as the type the body traits name when buffers moved to base-buffer on 2026-12-14, for no recorded reason.
 - **Others need the same type without base-http.** TLS frames records around a body's segments, the WebSocket encoder writes into one, base-kernel's TCP holds a send queue of them, and proxies forward them.
 
-`BufferList` gains `BodyBuffer`'s constructors and methods: `new`, `len`, `is_empty`, `From<SharedBytes>` and `From<Vec<u8>>`, `give`, `give_part` made public, `extend`, `spare_up_to` and `filled`, `own_mut`, `data`, `data_mut`, `segments`, `advance`, `take_front` and `clear`, and `with_read_size` and `with_pool`, the last becoming `with_provider`. The 1 KiB copy rule becomes base-buffer's, beside the 512-byte sharing floor. `BodyBuffer` is removed, not aliased. Claim 1c measured the nearest arrangement to the chosen one, own data as a range in front of the first given piece on base-buffer 0.2.0, with all 120 bodies cases overlapping `main`, and the held branch's hana run found the same against #130's merged head; the move itself changes no code path.
+`BufferList` gains `BodyBuffer`'s constructors and methods: `new`, `len`, `is_empty`, `From<SharedBytes>` and `From<Vec<u8>>`, `give`, `give_part` made public, `extend`, `spare_up_to` and `filled`, `own_mut`, `data`, `data_mut`, `segments`, `advance`, `take_front` and `clear`, and `with_read_size` and `with_pool`, the last becoming `with_provider`. `SharedBytesList`'s own methods stay on `BufferList` too: `push`, which appends a shared piece uncopied whatever its size, beside `give`, which copies pieces of 1 KiB or less, and `count`, `front`, `iter` and `fill_io_slices`. The 1 KiB copy rule becomes base-buffer's, beside the 512-byte sharing floor. `BodyBuffer` is removed, not aliased. Claim 1c measured the nearest arrangement to the chosen one, own data as a range in front of the first given piece on base-buffer 0.2.0, with all 120 bodies cases overlapping `main`, and the held branch's hana run found the same against #130's merged head; the move itself changes no code path.
 
 ### Order
 
 Decided by the user on 2026-12-23. Each step begins with its performance targets agreed with the user, is measured against the step before, and revises the [buffers design](buffers.md) to describe what it implemented. Step 1 follows base-http 0.5, released on 2026-12-23.
 
 1. **`BufferList` with own data as ranges anywhere.** `BufferList` in base-buffer holds shared segments with the writer's own data as ranges of its storage anywhere in the order, and takes `BodyBuffer`'s place in base-http's body traits. #130's header machinery goes, as above. The step picks up the held branch `own-data-in-front`, base-http's worktree `~/Developer/base-rs/base-http-own-front`, commits `984dd629`, `bf9d540f` and `a3a11eb3`. That branch keeps own data only before the first given piece. On hana it met the fan-out target, but gathered sends of 1 KiB or less were 2–13% slower, much of which its review attributed to `BodyBuffer` growing from 256 to 264 bytes. Its review also counted batching a second large message into one buffer at 3 allocations, and 2 for each after, where #130 took none. Own data as ranges anywhere, with the list kept small, is to remove both. The renames, `SharedBytes` to `SharedBuffer` and `SharedBytesList` to `BufferList`, are breaking for base-buffer and for base-http, which re-exports them. They come in this step's breaking releases, since base-http 0.5 shipped on base-buffer 0.2's names.
-2. **The bottom crate.** base-buffer becomes `no_std` with `alloc` and a `std` feature; the owned-I/O traits move into it from base-scheduler, which depends on it and re-exports them; `FrozenBuffer` becomes `SharedLease`. Since base-buffer can no longer name base-scheduler's pool, the `Provider` trait arrives here, as a source of storage base-scheduler's pools implement, without declared room, and `with_provider` replaces `with_pool`; it gains `reserve`, and its `allocate` returns an `OwnedBuffer` with headroom, in step 3, where `OwnedBuffer` first exists. Breaking for base-buffer and base-scheduler, in one coordinated round.
+2. **The bottom crate.** base-buffer becomes `no_std` with `alloc` and a `std` feature; the owned-I/O traits move into it from base-scheduler, which depends on it and re-exports them; `FrozenBuffer` becomes `SharedLease`. Since base-buffer can no longer name base-scheduler's pool, the `Provider` trait arrives here, as a source of storage base-scheduler's pools implement, without declared room, and `with_provider` replaces `with_pool`; the trait gains `reserve`, and its `allocate` returns an `OwnedBuffer` with headroom, in step 3, where `OwnedBuffer` first exists. Breaking for base-buffer and base-scheduler, in one coordinated round.
 3. **Reserves, `OwnedBuffer` and storage kinds.** `Reserve` and the provider's declared room, writers reporting their reserve, and `OwnedBuffer` with headroom, `prepend` and `append`. `StreamBuffer` is rebuilt over an `OwnedBuffer`, and its loan, `StreamBufferLoan`, becomes an `OwnedBuffer` of its room, which buffers over loans take in its place. Storage kinds become an enum in the handle with a provider table, and the share-or-copy rule gains the scarcity class, including pooled storage shared and returned to its pool, body-frames.md's second future direction.
 4. **io_uring storage kinds.** Registered pools for fixed-buffer operations and provided buffers from multishot receives, as [above](#staging-user-space-first); zero-copy sends opt-in.
 5. **base-kernel's TCP and drivers,** in the stages [above](#staging-user-space-first): TCP holding segments, drivers taking and giving them, then TSO and checksums by reference. None changes the protocol-facing interfaces.
@@ -519,7 +519,7 @@ Option (b) of [layering](#layering-and-dependencies): base-buffer becomes `no_st
 
 ### Names, and when they change
 
-`OwnedBuffer`, `SharedBuffer` and `BufferList`; `SharedBytes` becomes `SharedBuffer`, `SharedBytesList` `BufferList`, `StreamBufferLoan` an `OwnedBuffer` in step 3, and base-scheduler's `FrozenBuffer` becomes `SharedLease` in the round that moves the traits, when base-scheduler breaks anyway. The renames come with step 1's breaking releases: base-http 0.5 shipped on base-buffer 0.2's names, without a renames-only base-buffer 0.3.
+`OwnedBuffer`, `SharedBuffer` and `BufferList`; `SharedBytes` becomes `SharedBuffer`, `SharedBytesList` `BufferList`, `StreamBufferLoan` an `OwnedBuffer` in step 3, and base-scheduler's `FrozenBuffer` becomes `SharedLease` in the round that moves the traits, when base-scheduler breaks anyway. The base-buffer type renames come with step 1's breaking releases: base-http 0.5 shipped on base-buffer 0.2's names, without a renames-only base-buffer 0.3.
 
 ### `BodyBuffer` is `BufferList`
 
@@ -539,15 +539,20 @@ The five steps [above](#order), each with its performance targets agreed with th
 
 ### What this supersedes in the buffers design
 
-These [buffers design](buffers.md) records stand until the step that implements this design's replacement for them, which then revises them:
+These [buffers design](buffers.md) records stand until the step that implements this design's replacement for them, which then revises them. The rest, among them initialized memory, reading through a closure, lazy shrinking and its values, adopting vectors, compacting, clearing, unwind safety and bounded retention, carry over unchanged as `StreamBuffer`'s, whose policy step 3 keeps when it rebuilds it over an `OwnedBuffer`:
 
 - **"Scheduler primitives stay unopinionated"** (2026-12-14): base-scheduler adds no buffer type or trait method. Buffer policy stays out of the scheduler, but the owned-I/O traits move out of it in step 2, and its stream writers gain `reserve`, a provided method declaring none by default, in step 3.
 - **"A separate crate, `base-buffer`"** (2026-12-14): base-buffer sits above base-scheduler and depends on it. It becomes the bottom crate in step 2.
 - **"Names"** (2026-12-13, kept): `StreamBuffer`, `SharedBytes`, `StreamBufferLoan`, and `SharedBytesList` for the list. `SharedBytes` and `SharedBytesList` become `SharedBuffer` and `BufferList` in step 1, and `StreamBufferLoan` becomes an `OwnedBuffer` in step 3; `StreamBuffer` keeps its name.
-- **"A buffer over a loan"** (2026-12-18): `From<StreamBufferLoan> for StreamBuffer` and `take_loan`. In step 3 they take the `OwnedBuffer` that replaces the loan.
-- **"A contiguous stream buffer and a list of shared bytes"** (2026-12-14): the list gathers shared bytes only. From step 1 it also holds the writer's own data as ranges of its storage.
+- **"Loans now"** (2026-12-14), **"A buffer over a loan"** (2026-12-18) and **"Lending to one buffer again"** (2026-12-20): `lend`, `lend_up_to`, `restore`, `From<StreamBufferLoan> for StreamBuffer`, `take_loan`, `lend_to` and `restore_from` lend and take back a `StreamBufferLoan`. In step 3 the loan is the `OwnedBuffer` of the room, and these lend and take back that. The rules that a loan is the reserved room after the data, counted and owned, stay.
+- **"`SharedBytes` here"** (2026-12-14): `SharedBytes` stays in base-buffer, converting from base-scheduler's frozen views without an allocation. It is `SharedBuffer` from step 1, and in step 3 its owners become storage kinds, a pool's views held through the provider variant, still without an allocation.
+- **"A contiguous stream buffer and a list of shared bytes"** (2026-12-14): the list gathers shared bytes only. From step 1 it also holds the writer's own data as ranges of its storage, and the `SharedBytesList` the Design section describes, with its inline first segment and queue, becomes `BufferList`.
 - **"The pooled interface"** (2026-12-13): kernel-chosen buffers arrive as `SharedBytes` through a list without a copy. From step 4 they arrive as scarce `OwnedBuffer`s, copied when kept beyond the call. Its `with_pool` accepting any source once a second storage kind exists comes earlier, in step 2.
 - **"Sharing data handed out by reference"** (2026-12-21): pool slots and loans are not fenced, so their pieces are copied when kept. From step 3 bounded pool storage is shared while the pool has free slots, and returns to its pool on its last drop.
+- **Release order**: base-buffer requires base-scheduler 0.7, whose buffer types it uses and exposes, and is released after it. From step 2 base-scheduler depends on base-buffer, and the order of releases reverses.
+- **"A prefix fenced with a piece"** (2026-12-21): `fence(piece, prefix)` writes a header before a fenced piece for #130's header in place. That use goes with #130's header machinery in step 1, and `fence` keeps its piece without the prefix.
+- **"Copying small pieces"** (2026-12-13, kept): a piece is shared when at least 512 bytes and half of its storage, and copied otherwise. The rule stays, and in step 3 it gains the scarcity class, copying scarce storage whenever it is kept beyond the call.
+- **"Future directions"** (2026-12-21): a pooled block whose last holder returns it to its pool. Step 3 implements it, as bounded storage in the scarcity rule.
 - **Compatibility**: base-scheduler's types are part of base-buffer's interface, and `with_pool` takes base-scheduler's pool. From step 2 base-scheduler depends on base-buffer, and `with_provider` takes any provider.
 
 ### `prepend` without room returns `None`
