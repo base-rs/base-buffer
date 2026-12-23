@@ -1,6 +1,6 @@
 # `base-buffer`
 
-Buffers for protocols that read and write byte streams through [`base-scheduler`](https://github.com/base-rs/base-scheduler) capabilities: a reusable stream buffer that readers fill and parsers read in place, bytes shared without copying, and an ordered list of them for vectored writes.
+Buffers for protocols that read and write byte streams through [`base-scheduler`](https://github.com/base-rs/base-scheduler) capabilities: a reusable stream buffer that readers fill and parsers read in place, buffers shared without copying, and an ordered list of segments a writer fills for vectored writes, its own data anywhere among the shared ones.
 
 ## Usage
 
@@ -8,10 +8,10 @@ Buffers for protocols that read and write byte streams through [`base-scheduler`
 cargo add base-buffer
 ```
 
-The API is experimental. A reader fills a `StreamBuffer`'s spare room, a parser reads the data in place, and data that must outlive the next read leaves as `SharedBytes`, shared when large and copied when small:
+The API is experimental. A reader fills a `StreamBuffer`'s spare room, a parser reads the data in place, and data that must outlive the next read leaves as `SharedBuffer`, shared when large and copied when small:
 
 ```rust
-use base_buffer::{SharedBytes, SharedBytesList, StreamBuffer};
+use base_buffer::{BufferList, SharedBuffer, StreamBuffer};
 
 let mut buffer = StreamBuffer::new();
 let mut source: &[u8] = b"GET / HTTP/1.1\r\n\r\nbody";
@@ -22,15 +22,15 @@ let end = buffer.data().windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
 buffer.advance(end);
 let body = buffer.take_front(usize::MAX);
 
-let mut output = SharedBytesList::new();
-output.push(SharedBytes::from_static(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"));
+let mut output = BufferList::new();
+output.extend(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n");
 output.push(body);
 assert_eq!(output.count(), 2);
 ```
 
-- `StreamBuffer` is one contiguous region with a cursor. `spare_up_to` and `filled`, or `read_from` with any reader, fill the room after the data; `data`, `data_mut` and `advance` read and consume it in place; `take_front` hands its front out as `SharedBytes`, sharing a piece of at least 512 bytes and half of the storage and copying any other. `adopt` takes an owned vector as its storage without a copy when it has no data. `clear` returns grown storage to the read size. Storage grown for large data is kept while large data keeps coming, and returned to the read size once it has not been needed for a while. `lend` and `restore` lend the room to completion-based reads, and a buffer built from a loan, `StreamBuffer::from(loan)`, reaches only the lent room, for a reader that must not reach the lender's data; `take_loan` takes the loan back to restore what was read in place. `lend_to` and `restore_from` do the same with one buffer reused for every read, pointed at each new loan in place, for an owner that lends for each read. `fence` marks a piece of the data, large enough to share, as never written again while it is shared, so that `share` shares it from a shared borrow, as a reader handing out what it read by reference keeps it; `fence_floor` says below what length no piece is fenced. With `with_pool`, its storage comes from a `HeapBufferPool`, whose leases it splits to share pooled data.
-- `SharedBytes` are bytes shared without copying, from a stream buffer, a pool's frozen views, vectors, `Arc`s or static slices, or copied into a block of their own with `copy_from_slice`; they are an `IoBuf`.
-- `SharedBytesList` is an ordered list of `SharedBytes`, an `IoBufSequence` for owned vectored writes, which also fills `IoSlice`s for borrowed ones.
+- `StreamBuffer` is one contiguous region with a cursor. `spare_up_to` and `filled`, or `read_from` with any reader, fill the room after the data; `data`, `data_mut` and `advance` read and consume it in place; `take_front` hands its front out as `SharedBuffer`, sharing a piece of at least 512 bytes and half of the storage and copying any other. `adopt` takes an owned vector as its storage without a copy when it has no data. `clear` returns grown storage to the read size. Storage grown for large data is kept while large data keeps coming, and returned to the read size once it has not been needed for a while. `lend` and `restore` lend the room to completion-based reads, and a buffer built from a loan, `StreamBuffer::from(loan)`, reaches only the lent room, for a reader that must not reach the lender's data; `take_loan` takes the loan back to restore what was read in place. `lend_to` and `restore_from` do the same with one buffer reused for every read, pointed at each new loan in place, for an owner that lends for each read. `fence` marks a piece of the data, large enough to share, as never written again while it is shared, and says whether it did, so that `share` shares it from a shared borrow, as a reader handing out what it read by reference keeps it; `fence_floor` says below what length no piece is fenced. With `with_pool`, its storage comes from a `HeapBufferPool`, whose leases it splits to share pooled data.
+- `SharedBuffer` is a window of bytes shared without copying, from a stream buffer, a pool's frozen views, vectors, `Arc`s or static slices, or copied into a block of their own with `copy_from_slice`; it is an `IoBuf`.
+- `BufferList` is the ordered list a writer fills and a vectored write sends: shared buffers, given without a copy with `give` and `push`, and the writer's own data, written with `extend` or `spare_up_to` and `filled` into a `StreamBuffer` of its own, anywhere among them, kept where it is written, so that a frame's header before a shared payload, or a chunk's framing and trailers around and after one, costs no allocation, count or copy. `give` copies a piece of at most 1 KiB, or of the read size when that is smaller, after the own data instead. `data` and `advance`, `segments` or `fill_io_slices`, and `take_front` consume it; it is an `IoBufSequence` for owned vectored writes.
 
 base-scheduler's types are part of this crate's interface, so a minor release of base-scheduler that changes them is a minor release of this crate too; the [design](design/buffers.md#compatibility) says which.
 

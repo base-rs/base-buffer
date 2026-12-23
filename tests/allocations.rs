@@ -1,0 +1,129 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! A list reused across messages keeps their order without allocating: own
+//! data before, between and after shared segments stays where it is written.
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+};
+
+use base_buffer::{BufferList, SharedBuffer};
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+// Counts this thread's allocations, so that tests running beside it do not
+// disturb the count.
+struct Counting;
+
+// SAFETY: forwards to the system allocator, counting.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        // SAFETY: the caller's layout, as `GlobalAlloc::alloc` requires.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        // SAFETY: the caller's block, as `GlobalAlloc::realloc` requires.
+        unsafe { System.realloc(pointer, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: the caller's block, as `GlobalAlloc::dealloc` requires.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn allocations() -> usize {
+    ALLOCATIONS.with(Cell::get)
+}
+
+// What `round` allocates on a reused list, after two rounds to warm it up.
+fn steady(list: &mut BufferList, mut round: impl FnMut(&mut BufferList)) -> usize {
+    for _ in 0..2 {
+        round(list);
+        list.clear();
+    }
+    let before = allocations();
+    round(list);
+    list.clear();
+    allocations() - before
+}
+
+#[test]
+fn a_list_is_no_larger_than_a_stream_buffer_and_a_list_of_shared_segments() {
+    // The body buffer it replaces was 256 bytes: a stream buffer and a list
+    // of shared segments.
+    assert!(std::mem::size_of::<BufferList>() <= 256);
+}
+
+#[test]
+fn headers_before_shared_payloads_allocate_nothing() {
+    let payload = SharedBuffer::from(vec![7u8; 4096]);
+    let more = SharedBuffer::from(vec![8u8; 70_000]);
+    let mut list = BufferList::new();
+    // One message, as fan-out writes each connection's.
+    assert_eq!(
+        steady(&mut list, |list| {
+            list.extend(&[0x82, 0x7e, 0x10, 0x00]);
+            list.give(payload.clone());
+            assert_eq!(list.count(), 2);
+        }),
+        0
+    );
+    // Several, batched into one list before a write.
+    assert_eq!(
+        steady(&mut list, |list| {
+            for message in [&payload, &more, &payload, &more] {
+                list.extend(&[0x82, 0x7e, 0x10, 0x00]);
+                list.give(message.clone());
+            }
+            assert_eq!(list.count(), 8);
+        }),
+        0
+    );
+}
+
+#[test]
+fn framing_after_and_between_shared_pieces_allocates_nothing() {
+    // Chunked framing: a size line before each chunk, its closing line after
+    // it, then a trailer section after the last.
+    let chunk = SharedBuffer::from(vec![1u8; 8192]);
+    let mut list = BufferList::new();
+    assert_eq!(
+        steady(&mut list, |list| {
+            for _ in 0..3 {
+                list.extend(b"2000\r\n");
+                list.give(chunk.clone());
+                list.extend(b"\r\n");
+            }
+            list.extend(b"0\r\ntrailer: yes\r\n\r\n");
+            assert_eq!(list.count(), 7);
+            assert_eq!(list.len(), 3 * (6 + 8192 + 2) + 19);
+        }),
+        0
+    );
+    // And consumed a piece at a time, as a writer that takes part of a
+    // write advances.
+    assert_eq!(
+        steady(&mut list, |list| {
+            list.extend(b"2000\r\n");
+            list.give(chunk.clone());
+            list.extend(b"\r\n");
+            list.give(chunk.clone());
+            while !list.is_empty() {
+                let n = list.data().len().min(1000);
+                list.advance(n);
+            }
+        }),
+        0
+    );
+}

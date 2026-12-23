@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 //! Heap storage behind [`StreamBuffer`](crate::StreamBuffer),
-//! [`SharedBytes`](crate::SharedBytes) and
+//! [`SharedBuffer`](crate::SharedBuffer) and
 //! [`StreamBufferLoan`](crate::StreamBufferLoan): blocks counted by their
 //! holders in the same allocation. No holder reaches a whole block: each
 //! reaches only the range it was given, so a stream buffer writing after the
