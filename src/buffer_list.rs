@@ -10,7 +10,8 @@ use std::{collections::VecDeque, io::IoSlice, ops::Range};
 // and written as a slice of its own, costs more than copying it.
 const COPIED_GIVEN: usize = 1024;
 
-// The entries after the first shared segment a cleared list keeps room for.
+// The entries after the first shared segment an emptied list keeps room for
+// at least.
 const KEPT: usize = 8;
 
 /// An ordered list of segments a writer fills and a consumer sends: shared
@@ -79,16 +80,24 @@ struct Rest {
     entries: VecDeque<Entry>,
     // The length of the own data in `entries`.
     own: usize,
+    // The most entries held since the queue last emptied.
+    used: usize,
 }
 
 impl Rest {
-    // Keep the empty queue's memory for a few entries, as a cleared list
-    // does, however many it once held.
+    // As the queue empties, keep its memory while it is used: for the most
+    // entries it held since it last emptied, or a few, returning the rest
+    // only when it has more than twice that, as a stream buffer returns grown
+    // storage once it is no longer needed. A list batching the same messages
+    // round after round so allocates nothing once warm, and one that held
+    // many once returns them after a smaller round.
     #[inline]
     fn keep_room(&mut self) {
-        if self.entries.capacity() > KEPT {
-            self.entries.shrink_to(KEPT);
+        let keep = self.used.max(KEPT);
+        if self.entries.capacity() > 2 * keep {
+            self.entries.shrink_to(keep);
         }
+        self.used = 0;
     }
 }
 
@@ -204,6 +213,7 @@ impl BufferList {
             rest.own += after;
         }
         rest.entries.push_back(Entry::Shared(data));
+        rest.used = rest.used.max(rest.entries.len());
     }
 
     /// Copy `bytes` after the data, into the own storage.
@@ -462,6 +472,9 @@ impl BufferList {
         let Some(rest) = &mut self.rest else {
             return;
         };
+        if rest.entries.is_empty() {
+            return;
+        }
         match rest.entries.pop_front() {
             Some(Entry::Own(length)) => {
                 self.front = length;
@@ -472,14 +485,16 @@ impl BufferList {
                 }
             }
             Some(Entry::Shared(next)) => self.first = Some(next),
-            None => {}
+            None => unreachable!("a queue found not empty"),
         }
+        // The queue emptied as the list was consumed.
         if rest.entries.is_empty() {
             rest.keep_room();
         }
     }
 
-    // Drop every shared segment, keeping the queue's memory for a few.
+    // Drop every shared segment, keeping the queue's memory as `keep_room`
+    // decides.
     #[inline]
     fn drop_shared(&mut self) {
         self.first = None;
@@ -531,7 +546,8 @@ impl BufferList {
     }
 
     /// Drop all the data, keeping the own storage and the queue's memory for
-    /// the next use.
+    /// the next use: room for the most segments it held since it last
+    /// emptied, or a few, returning more than twice that.
     #[inline]
     pub fn clear(&mut self) {
         if self.first.is_some() {

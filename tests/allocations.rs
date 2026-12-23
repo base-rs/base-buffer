@@ -135,8 +135,8 @@ fn framing_after_and_between_shared_pieces_allocates_nothing() {
 #[test]
 fn a_list_drained_or_gathered_keeps_room_for_a_few_segments() {
     // However many segments it once held, a list emptied by taking its front,
-    // gathering it or clearing it keeps its own storage and room for a few
-    // segments, and no more.
+    // gathering it or clearing it keeps its own storage and, after a smaller
+    // round, room for a few segments, and no more.
     let chunk = SharedBuffer::from(vec![2u8; 4096]);
     let live = || LIVE.with(Cell::get);
     for drain in 0..3 {
@@ -152,10 +152,87 @@ fn a_list_drained_or_gathered_keeps_room_for_a_few_segments() {
             _ => {}
         }
         list.clear();
+        // Kept for a round like it, and returned after a smaller one.
+        assert!(live() - before > 100_000 || drain == 0);
+        list.extend(b"hd");
+        list.give(chunk.clone());
+        list.extend(b"hd");
+        list.give(chunk.clone());
+        list.clear();
         // The own storage, back to twice its read size at most, the queue's
         // box and room for a few entries.
         let kept = live() - before;
         assert!(kept <= 4096, "{drain}: {kept} bytes kept");
         drop(list);
     }
+}
+
+#[test]
+fn batches_larger_than_the_room_kept_allocate_nothing_once_warm() {
+    // A reused list batching large messages, a header and a shared payload
+    // each, two segments, allocates nothing in a round after the first,
+    // however many it batches, consumed by a write or cleared.
+    let payload = SharedBuffer::from(vec![7u8; 4096]);
+    for messages in [4, 16, 64] {
+        for advance in [true, false] {
+            let mut list = BufferList::new();
+            for round in 0..6 {
+                let before = allocations();
+                for _ in 0..messages {
+                    list.extend(&[0x82, 0x7e, 0x10, 0x00]);
+                    list.give(payload.clone());
+                }
+                assert_eq!(list.count(), 2 * messages);
+                if advance {
+                    let n = list.len();
+                    list.advance(n);
+                }
+                list.clear();
+                if round > 0 {
+                    assert_eq!(
+                        allocations() - before,
+                        0,
+                        "{messages} messages, round {round}"
+                    );
+                }
+            }
+        }
+    }
+    // Draining with take_front, its queue too: only the small headers taken
+    // out to keep are copied, one block each.
+    let mut list = BufferList::new();
+    for round in 0..4 {
+        let before = allocations();
+        for _ in 0..16 {
+            list.extend(&[0x82, 0x7e, 0x10, 0x00]);
+            list.give(payload.clone());
+        }
+        while list.take_front(usize::MAX).is_some() {}
+        list.clear();
+        if round > 0 {
+            assert_eq!(allocations() - before, 16);
+        }
+    }
+}
+
+#[test]
+fn a_spike_of_segments_is_returned_after_a_smaller_round() {
+    // A round of many segments keeps its queue for a round like it; after a
+    // smaller round, the list keeps room for that one, not the spike.
+    let chunk = SharedBuffer::from(vec![2u8; 4096]);
+    let live = || LIVE.with(Cell::get);
+    let mut list = BufferList::with_read_size(1024);
+    let round = |list: &mut BufferList, messages: usize| {
+        for _ in 0..messages {
+            list.extend(b"hd");
+            list.give(chunk.clone());
+        }
+        list.clear();
+    };
+    round(&mut list, 16);
+    let small = live();
+    round(&mut list, 1000);
+    assert!(live() - small > 100_000);
+    round(&mut list, 16);
+    assert!(live() - small <= 2048, "{} bytes kept", live() - small);
 }
