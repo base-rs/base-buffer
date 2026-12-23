@@ -4,6 +4,8 @@ A protocol keeps a buffer for each stream it reads: bytes arrive in it, a parser
 
 In plain terms: a `StreamBuffer` is one contiguous region with a cursor, like Ruby's `IO::Buffer` with a slice as the cursor, or a socket buffer's linear area. Reads fill the room after the data, parsers read and change the data in place, and the front leaves as `SharedBytes`, shared when large and copied when small. A `SharedBytesList` is an owned, growable I/O vector of `SharedBytes`, which a vectored write sends in one transfer.
 
+This note describes the current implementation. The [buffer model](buffer-model.md), accepted on 2026-12-23, is the design it moves to, step by step, each step revising this note.
+
 ## Summary
 
 - **Scheduler primitives stay unopinionated.** base-scheduler keeps `read_into(&mut [u8])`, owned reads into an `IoBufMut`, and its pool's leases and frozen views; it adds no buffer type or trait method. Buffer policy, when to share and when to copy, how to size and when to shrink, lives here.
