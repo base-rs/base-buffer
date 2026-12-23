@@ -26,16 +26,16 @@ const SHARE_FLOOR: usize = 512;
 // twice that size, and storage grew no more meanwhile: an owner reading one
 // large message after another reuses its storage rather than growing it again
 // for each, and one that has returned to small messages gives it back soon.
-const SHRINK_AFTER: u8 = 16;
+pub(crate) const SHRINK_AFTER: u8 = 16;
 
 // Storage larger than this is returned to the size the buffer keeps whenever
 // its data empties, however recently it was needed, bounding what an idle
 // owner keeps. Unit tests use a smaller limit, so that they reach it quickly,
 // under Miri too.
 #[cfg(not(test))]
-const KEPT_LIMIT: usize = 4 << 20;
+pub(crate) const KEPT_LIMIT: usize = 4 << 20;
 #[cfg(test)]
-const KEPT_LIMIT: usize = 64 << 10;
+pub(crate) const KEPT_LIMIT: usize = 64 << 10;
 
 /// A reusable buffer for the data of a sequential byte source, which its
 /// owner keeps across reads: one contiguous region of storage with a cursor,

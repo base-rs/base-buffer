@@ -14,6 +14,11 @@ const COPIED_GIVEN: usize = 1024;
 // at least.
 const KEPT: usize = 8;
 
+// A queue's memory past twice `KEPT` is returned, as a stream buffer's grown
+// storage is, once `SHRINK_AFTER` emptyings in a row needed no more than half
+// of it, and whenever the queue empties when it is larger than `KEPT_LIMIT`.
+use crate::stream_buffer::{KEPT_LIMIT, SHRINK_AFTER};
+
 /// An ordered list of segments a writer fills and a consumer sends: shared
 /// segments, given without a copy as [`SharedBuffer`]s, and the writer's own
 /// data, copied or read into storage of the list's own, a [`StreamBuffer`],
@@ -82,22 +87,48 @@ struct Rest {
     own: usize,
     // The most entries held since the queue last emptied.
     used: usize,
+    // The emptyings in a row that needed no more than half the queue's room,
+    // and the most entries any of them held.
+    idle: u8,
+    peak: usize,
 }
 
 impl Rest {
-    // As the queue empties, keep its memory while it is used: for the most
-    // entries it held since it last emptied, or a few, returning the rest
-    // only when it has more than twice that, as a stream buffer returns grown
-    // storage once it is no longer needed. A list batching the same messages
-    // round after round so allocates nothing once warm, and one that held
-    // many once returns them after a smaller round.
-    #[inline]
+    // As the queue empties, keep its memory while it keeps being needed: an
+    // emptying that held more than half of it, or a queue of no more than
+    // twice `KEPT`, keeps it all. Past `KEPT_LIMIT` it returns to `KEPT` at
+    // once; otherwise after `SHRINK_AFTER` emptyings in a row that held no
+    // more than half of it, to the most entries any of them held. A list
+    // batching the same number of messages each round, written out at once
+    // or in parts, so allocates nothing once warm, nor one whose batches vary
+    // while one needing more than half the room comes at least every
+    // `SHRINK_AFTER` emptyings; one that held many once gives them back
+    // after that many smaller emptyings. Counted by emptying, not by round:
+    // a round that adds to the list after its queue emptied empties it
+    // twice. Called only as the queue goes from holding entries to holding
+    // none.
+    #[cold]
     fn keep_room(&mut self) {
-        let keep = self.used.max(KEPT);
-        if self.entries.capacity() > 2 * keep {
-            self.entries.shrink_to(keep);
+        let used = std::mem::take(&mut self.used);
+        let capacity = self.entries.capacity();
+        if capacity.saturating_mul(size_of::<Entry>()) > KEPT_LIMIT {
+            self.entries.shrink_to(KEPT);
+            self.idle = 0;
+            self.peak = 0;
+            return;
         }
-        self.used = 0;
+        if capacity <= 2 * KEPT || 2 * used > capacity {
+            self.idle = 0;
+            self.peak = 0;
+            return;
+        }
+        self.idle += 1;
+        self.peak = self.peak.max(used);
+        if self.idle >= SHRINK_AFTER {
+            self.entries.shrink_to(self.peak.max(KEPT));
+            self.idle = 0;
+            self.peak = 0;
+        }
     }
 }
 
@@ -278,6 +309,7 @@ impl BufferList {
                 .replace(front)
                 .expect("shared data after own data");
             rest.entries.push_front(Entry::Shared(first));
+            rest.used = rest.used.max(rest.entries.len());
         }
         self.front = 0;
     }
@@ -360,9 +392,12 @@ impl BufferList {
         }
         self.own.extend(&own[at..]);
         if let Some(rest) = &mut self.rest {
+            let emptied = !entries.is_empty();
             rest.entries = entries;
             rest.entries.clear();
-            rest.keep_room();
+            if emptied {
+                rest.keep_room();
+            }
         }
     }
 
@@ -500,10 +535,12 @@ impl BufferList {
         self.first = None;
         self.front = 0;
         self.shared = 0;
-        if let Some(rest) = &mut self.rest {
+        if let Some(rest) = &mut self.rest
+            && !rest.entries.is_empty()
+        {
             rest.entries.clear();
-            rest.keep_room();
             rest.own = 0;
+            rest.keep_room();
         }
     }
 
@@ -546,8 +583,8 @@ impl BufferList {
     }
 
     /// Drop all the data, keeping the own storage and the queue's memory for
-    /// the next use: room for the most segments it held since it last
-    /// emptied, or a few, returning more than twice that.
+    /// the next use while it keeps being needed, as a stream buffer keeps
+    /// grown storage.
     #[inline]
     pub fn clear(&mut self) {
         if self.first.is_some() {
