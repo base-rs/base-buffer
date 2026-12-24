@@ -223,27 +223,20 @@ impl Pool {
     // the waiter does not see is published after the flags, so it notifies.
     fn change_waiters(&self, arriving: bool) {
         let (edge, after) = if arriving { (0, 1) } else { (1, 0) };
-        let mut count = self.waiters.load(Ordering::Acquire);
         loop {
-            if count & CHANGING != 0 {
-                core::hint::spin_loop();
-                count = self.waiters.load(Ordering::Acquire);
-                continue;
-            }
-            let next = if count == edge {
-                CHANGING
-            } else if arriving {
-                count + 1
-            } else {
-                count - 1
-            };
-            match self.waiters.compare_exchange_weak(
-                count,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) if next == CHANGING => {
+            // Renamed `try_update` after the minimum Rust version.
+            #[allow(deprecated)]
+            let changed = self
+                .waiters
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    (count & CHANGING == 0).then(|| match count {
+                        _ if count == edge => CHANGING,
+                        _ if arriving => count + 1,
+                        _ => count - 1,
+                    })
+                });
+            match changed {
+                Ok(count) if count == edge => {
                     for word in &self.slab.free {
                         if arriving {
                             word.fetch_or(WAITING, Ordering::Release);
@@ -255,7 +248,12 @@ impl Pool {
                     return;
                 }
                 Ok(_) => return,
-                Err(current) => count = current,
+                // Another waiter is flagging or unflagging the words.
+                Err(_) => {
+                    #[cfg(test)]
+                    tests::SPUN.store(true, Ordering::Relaxed);
+                    core::hint::spin_loop();
+                }
             }
         }
     }

@@ -7,10 +7,13 @@ use std::{
     boxed::Box,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::pin,
-    sync::{Barrier, Mutex},
+    sync::{Barrier, Mutex, atomic::AtomicBool},
     thread,
     vec::Vec,
 };
+
+// Set when a waiter has found another flagging or unflagging the words.
+pub(super) static SPUN: AtomicBool = AtomicBool::new(false);
 
 fn flags(pool: &SlotPool) -> Vec<bool> {
     pool.0
@@ -244,4 +247,27 @@ fn waiters_arriving_and_leaving_together_keep_the_words_flagged() {
     });
     assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
     assert_eq!(flags(&pool), [false, false]);
+}
+
+// A waiter arriving while another flags the words waits for it to finish,
+// then is counted with the words still flagged.
+#[test]
+fn a_waiter_arriving_during_a_transition_waits_for_it() {
+    let pool = SlotPool::new(1, 8).unwrap();
+    pool.0.change_waiters(true);
+    pool.0.waiters.store(CHANGING, Ordering::Release);
+    thread::scope(|scope| {
+        let arriving = scope.spawn(|| pool.0.change_waiters(true));
+        while !SPUN.load(Ordering::Relaxed) {
+            thread::yield_now();
+        }
+        pool.0.waiters.store(1, Ordering::Release);
+        arriving.join().unwrap();
+    });
+    assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 2);
+    assert_eq!(flags(&pool), [true]);
+    pool.0.change_waiters(false);
+    pool.0.change_waiters(false);
+    assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
+    assert_eq!(flags(&pool), [false]);
 }

@@ -223,6 +223,7 @@ fn aligned_slots_share_one_slab_without_aliasing_other_live_slots() {
             ..BufferPoolOptions::new(3, 257)
         })
         .unwrap();
+        assert_eq!(pool.alignment(), alignment);
         let mut first = pool.try_acquire().unwrap();
         let mut second = pool.try_acquire().unwrap();
         let mut third = pool.try_acquire().unwrap();

@@ -284,3 +284,15 @@ fn random_splits_keep_every_view_intact() {
         assert!(pool.try_acquire().is_some());
     }
 }
+
+#[test]
+fn a_lease_is_a_receive_buffer_shared_when_frozen() {
+    let pool = SlotPool::new(1, 16).unwrap();
+    let mut lease = filled(&pool);
+    ReceiveBuffer::truncate(&mut lease, 3);
+    let shared: SharedLease = ReceiveBuffer::freeze(lease);
+    assert_eq!(shared.as_ref(), [0, 1, 2]);
+    assert!(pool.try_acquire().is_none());
+    drop(shared);
+    assert!(pool.try_acquire().is_some());
+}

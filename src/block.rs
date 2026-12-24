@@ -8,8 +8,12 @@
 //! reaches only the range it was given, so a stream buffer writing after the
 //! ranges it shared never aliases a reader.
 
-use alloc::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
+use alloc::{
+    alloc::{Layout, dealloc, realloc},
+    boxed::Box,
+};
 use core::{
+    mem::MaybeUninit,
     ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -125,12 +129,12 @@ impl Block {
     #[inline]
     pub(crate) fn allocate(capacity: usize) -> Self {
         let units = units_for(capacity).expect("block size overflow");
-        // SAFETY: `units_for` bounds the units.
-        let layout = unsafe { layout(units) };
-        // SAFETY: the layout has at least the header's unit, so is not empty.
-        let Some(start) = NonNull::new(unsafe { alloc(layout) }) else {
-            handle_alloc_error(layout)
-        };
+        // A boxed slice of `units` units has the layout of exactly that many,
+        // which the block frees and reallocates it with.
+        let start = NonNull::from(Box::leak(Box::<[MaybeUninit<Header>]>::new_uninit_slice(
+            units,
+        )))
+        .cast::<u8>();
         // SAFETY: the allocation is new, of `units` units.
         Self {
             header: unsafe { Self::header_in(start, units) },
