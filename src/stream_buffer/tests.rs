@@ -28,7 +28,7 @@ fn owned_read(mut loan: StreamBufferLoan, bytes: &[u8]) -> (usize, StreamBufferL
 }
 
 // Whether `piece` is a range of the buffer's storage, rather than a copy.
-fn shares(buffer: &StreamBuffer, piece: &SharedBytes) -> bool {
+fn shares(buffer: &StreamBuffer, piece: &SharedBuffer) -> bool {
     let start = buffer.base.0.as_ptr() as usize;
     let address = piece.as_ptr() as usize;
     address >= start && address < start + buffer.capacity()
@@ -486,7 +486,7 @@ fn model_check(seed: u64, steps: usize, pool: Option<HeapBufferPool>) {
         buffer = buffer.with_pool(pool);
     }
     let mut model: Vec<u8> = Vec::new();
-    let mut held: Vec<(SharedBytes, Vec<u8>)> = Vec::new();
+    let mut held: Vec<(SharedBuffer, Vec<u8>)> = Vec::new();
     let mut loans: Vec<StreamBufferLoan> = Vec::new();
     let mut counter = 0u8;
     let mut fresh = |n: usize| -> Vec<u8> {
@@ -1196,11 +1196,11 @@ fn fenced_data_is_shared_from_a_shared_borrow_and_never_written_again() {
             "{floor} {capacity}"
         );
         // Too short, or not half of the storage, a piece is not fenced.
-        assert!(buffer.fence(0..SHARE_FLOOR - 1, &[]).is_none());
-        assert!(buffer.fence(4..floor - 1 + 4, &[]).is_none());
+        assert!(!buffer.fence(0..SHARE_FLOOR - 1));
+        assert!(!buffer.fence(4..floor - 1 + 4));
         assert!(buffer.share(&buffer.data()[..length], 0).is_none());
         // Fenced, it is shared where it lies, and so is any part of it.
-        assert!(buffer.fence(0..length, &[]).is_some());
+        assert!(buffer.fence(0..length));
         let piece = buffer.share(&buffer.data()[..length], 0).expect("shared");
         assert_eq!(piece.as_ptr(), buffer.data().as_ptr());
         assert_eq!(buffer.share(&buffer.data()[1..10], 0).unwrap(), [b'a'; 9]);
@@ -1211,6 +1211,7 @@ fn fenced_data_is_shared_from_a_shared_borrow_and_never_written_again() {
                 .is_none()
         );
         assert!(buffer.share(&[], 0).is_none());
+        assert!(buffer.share(buffer.data(), usize::MAX).is_none());
         assert!(buffer.share(&[b'a'; 8], 0).is_none());
         // Sharing a shorter front never lowers the fence after it.
         let taken = capacity.div_ceil(2);
@@ -1239,7 +1240,7 @@ fn fenced_data_is_shared_from_a_shared_borrow_and_never_written_again() {
     let mut pooled = StreamBuffer::with_read_size(R).with_pool(pool(1));
     read(&mut pooled, &[b'p'; R]);
     assert_eq!(pooled.fence_floor(), SHARE_FLOOR);
-    assert!(pooled.fence(0..R, &[]).is_none());
+    assert!(!pooled.fence(0..R));
     // A piece of a slot shared from its front lies before the mark, and is
     // not shared again from a shared borrow, since the lease holds the slot.
     let piece = pooled.take_front(R);
@@ -1250,54 +1251,7 @@ fn fenced_data_is_shared_from_a_shared_borrow_and_never_written_again() {
     input.lend_to(&mut lent);
     read(&mut lent, &[b'l'; R]);
     assert_eq!(lent.fence_floor(), SHARE_FLOOR.max(R.div_ceil(2)));
-    assert!(lent.fence(0..R, &[]).is_none());
-    assert!(catch_unwind(AssertUnwindSafe(|| lent.fence(0..R + 1, &[]).is_some())).is_err());
-    assert_eq!(SharedBytes::copy_from_slice(b"copy"), b"copy");
-}
-
-#[test]
-fn a_prefix_is_written_before_a_fenced_piece_where_it_is_the_buffers_alone() {
-    let mut buffer = StreamBuffer::with_read_size(R);
-    read(&mut buffer, b"head");
-    read(&mut buffer, &[b'a'; R]);
-    // Within the data before the piece.
-    assert_eq!(buffer.fence(4..4 + R, b"HD"), Some(2));
-    let framed = buffer.share(&buffer.data()[4..4 + R], 2).expect("shared");
-    assert_eq!(&framed[..3], b"HDa");
-    assert_eq!(framed.len(), R + 2);
-    assert_eq!(buffer.data()[..4], *b"heHD");
-    // Over consumed bytes before the data, once the data has moved on.
-    let mut buffer = StreamBuffer::with_read_size(R);
-    read(&mut buffer, b"consumed");
-    read(&mut buffer, &[b'b'; R]);
-    buffer.advance(8);
-    assert_eq!(buffer.fence(0..R, b"PREFIX"), Some(6));
-    let framed = buffer.share(buffer.data(), 6).expect("shared");
-    assert_eq!(&framed[..7], b"PREFIXb");
-    // Not where there is no room, nor over shared bytes: fenced alone.
-    assert_eq!(buffer.fence(0..R, b"far too long a prefix"), Some(0));
-    let mut buffer = StreamBuffer::with_read_size(R);
-    read(&mut buffer, &[b'c'; R]);
-    assert_eq!(buffer.fence(0..R, b"no room"), Some(0));
-    assert!(buffer.share(buffer.data(), 1).is_none());
-    assert!(buffer.share(buffer.data(), usize::MAX).is_none());
-    let piece = buffer.take_front(R);
-    read(&mut buffer, &[b'd'; R]);
-    assert_eq!(buffer.fence(0..R, b"shared"), Some(0));
-    assert_eq!(piece, [b'c'; R]);
-    // Nor over bytes shared from the front of the same storage, right
-    // before the piece.
-    let mut buffer = StreamBuffer::with_read_size(2 * R);
-    read(&mut buffer, &[b'f'; 2 * R]);
-    let piece = buffer.take_front(R);
-    assert_eq!(buffer.data().as_ptr(), piece.as_ptr().wrapping_add(R));
-    assert_eq!(buffer.fence(0..R, b"XY"), Some(0));
-    assert_eq!(piece, [b'f'; R]);
-    // Nothing is written when nothing is fenced.
-    let mut buffer = StreamBuffer::with_read_size(4 * R);
-    read(&mut buffer, b"xy");
-    read(&mut buffer, &[b'e'; SHARE_FLOOR]);
-    buffer.reserve(4 * R);
-    assert_eq!(buffer.fence(2..2 + SHARE_FLOOR, b"zz"), None);
-    assert_eq!(&buffer.data()[..2], b"xy");
+    assert!(!lent.fence(0..R));
+    assert!(catch_unwind(AssertUnwindSafe(|| lent.fence(0..R + 1))).is_err());
+    assert_eq!(SharedBuffer::copy_from_slice(b"copy"), b"copy");
 }

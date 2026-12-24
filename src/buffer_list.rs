@@ -1,0 +1,766 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+use crate::{SharedBuffer, StreamBuffer};
+use base_scheduler::{HeapBufferPool, IoBufSequence};
+use std::{collections::VecDeque, io::IoSlice, ops::Range};
+
+// Given data of at most this many bytes is copied into the own storage: a
+// segment of its own, with its handle in the list, dropped after the write
+// and written as a slice of its own, costs more than copying it.
+const COPIED_GIVEN: usize = 1024;
+
+// The entries after the first shared segment an emptied list keeps room for
+// at least.
+const KEPT: usize = 8;
+
+// A queue's memory past twice `KEPT` is returned, as a stream buffer's grown
+// storage is, once `SHRINK_AFTER` emptyings in a row needed no more than half
+// of it, and whenever the queue empties when it is larger than `KEPT_LIMIT`.
+// Unit tests in this crate see the stream buffer's smaller test limit, 64
+// KiB, a queue of 1,024 entries; the integration tests see 4 MiB.
+use crate::stream_buffer::{KEPT_LIMIT, SHRINK_AFTER};
+
+/// An ordered list of segments a writer fills and a consumer sends: shared
+/// segments, given without a copy as [`SharedBuffer`]s, and the writer's own
+/// data, copied or read into storage of the list's own, a [`StreamBuffer`],
+/// anywhere in the order. A frame's header written before a shared payload,
+/// a chunk's size line and its closing line around one, or a trailer after
+/// one stays where it is written, as a range of the own storage, so keeping
+/// the order costs no allocation, no count and no copy.
+///
+/// Given data of at most 1 KiB, or of the read size when that is smaller, is
+/// copied after the data instead, with [`give`](Self::give), since a segment
+/// of its own costs more to keep and to write than the copy, and small pieces
+/// given one after another then gather in one region;
+/// [`push`](Self::push) gives a segment without a copy whatever its size.
+///
+/// A consumer takes the data a segment at a time, with [`data`](Self::data)
+/// and [`advance`](Self::advance), sends every segment at once from
+/// [`segments`](Self::segments) or [`fill_io_slices`](Self::fill_io_slices),
+/// or keeps data beyond the list's next use with
+/// [`take_front`](Self::take_front). The owner keeps the list across reads
+/// and messages, and clears it before reusing it.
+///
+/// ```rust
+/// use base_buffer::{BufferList, SharedBuffer};
+///
+/// let mut list = BufferList::new();
+/// list.extend(b"head");
+/// list.give(SharedBuffer::from_static(&[1; 4096]));
+/// list.extend(b"tail");
+/// assert_eq!(list.segments().map(<[u8]>::len).collect::<Vec<_>>(), [4, 4096, 4]);
+/// assert_eq!(list.data(), b"head");
+/// list.advance(4 + 4096);
+/// assert_eq!(list.data(), b"tail");
+/// // A small piece is copied after the own data.
+/// list.give(SharedBuffer::from_static(b" more"));
+/// assert_eq!(list.data(), b"tail more");
+/// ```
+///
+/// The first shared segment is kept inline, with the length of the own data
+/// before it, and only later segments in a queue of their own, allocated the
+/// first time one is added and kept when the list is cleared: a list of own
+/// data alone, of one shared segment, or of a header and a shared payload,
+/// never touches the queue.
+#[derive(Default)]
+pub struct BufferList {
+    own: StreamBuffer,
+    // The first shared segment, `None` only when no shared data is held;
+    // the own data's first `front` bytes come before it.
+    first: Option<SharedBuffer>,
+    front: usize,
+    // The length of all the shared segments.
+    shared: usize,
+    // What comes after the first shared segment, but for the own data after
+    // the last shared segment; empty when nothing does.
+    rest: Option<Box<Rest>>,
+}
+
+// The segments after the first shared one, in order: shared segments, and
+// ranges of the own data, by length, since the own data is written in order
+// and consumed from its front, so its ranges follow each other in it. The own
+// data after the last of them comes after the last shared segment. No entry
+// is empty, and a range of own data is always followed by a shared segment.
+#[derive(Default)]
+struct Rest {
+    entries: VecDeque<Entry>,
+    // The length of the own data in `entries`.
+    own: usize,
+    // The most entries held since the queue last emptied.
+    used: usize,
+    // The emptyings in a row that needed no more than half the queue's room,
+    // and the most entries any of them held.
+    idle: u8,
+    peak: usize,
+}
+
+impl Rest {
+    // As the queue empties, keep its memory while it keeps being needed. Past
+    // `KEPT_LIMIT` it returns to `KEPT` at once, however much that emptying
+    // held. Otherwise an emptying that held more than half of it, or a queue
+    // of no more than twice `KEPT`, keeps it all, and after `SHRINK_AFTER`
+    // emptyings in a row that held no more than half of it, it returns to the
+    // most entries any of them held, and at least `KEPT`. A list batching the
+    // same number of messages each round, written out at once or in parts, so
+    // allocates nothing once warm, nor one whose batches vary while one
+    // needing more than half the room comes at least every `SHRINK_AFTER`
+    // emptyings; one that held many once gives them back after that many
+    // smaller emptyings. Counted by emptying, not by round: a round that adds
+    // to the list after its queue emptied empties it twice. Called only as the
+    // queue goes from holding entries to holding none.
+    #[cold]
+    fn keep_room(&mut self) {
+        let used = std::mem::take(&mut self.used);
+        let capacity = self.entries.capacity();
+        if capacity.saturating_mul(size_of::<Entry>()) > KEPT_LIMIT {
+            self.entries.shrink_to(KEPT);
+            self.idle = 0;
+            self.peak = 0;
+            return;
+        }
+        if capacity <= 2 * KEPT || 2 * used > capacity {
+            self.idle = 0;
+            self.peak = 0;
+            return;
+        }
+        self.idle += 1;
+        self.peak = self.peak.max(used);
+        if self.idle >= SHRINK_AFTER {
+            self.entries.shrink_to(self.peak.max(KEPT));
+            self.idle = 0;
+            self.peak = 0;
+        }
+    }
+}
+
+enum Entry {
+    Shared(SharedBuffer),
+    Own(usize),
+}
+
+impl BufferList {
+    /// An empty list, reading 16 KiB at a time into its own storage, which
+    /// it allocates at its first use.
+    #[inline]
+    pub const fn new() -> Self {
+        Self::with_own(StreamBuffer::new())
+    }
+
+    /// An empty list whose own storage reads `read_size` bytes at a time.
+    ///
+    /// # Panics
+    ///
+    /// When `read_size` is 0.
+    #[inline]
+    pub const fn with_read_size(read_size: usize) -> Self {
+        Self::with_own(StreamBuffer::with_read_size(read_size))
+    }
+
+    const fn with_own(own: StreamBuffer) -> Self {
+        Self {
+            own,
+            first: None,
+            front: 0,
+            shared: 0,
+            rest: None,
+        }
+    }
+
+    /// Take the own storage from `pool`'s slots when one is free and large
+    /// enough, and from the heap otherwise.
+    pub fn with_pool(mut self, pool: HeapBufferPool) -> Self {
+        self.own = std::mem::take(&mut self.own).with_pool(pool);
+        self
+    }
+
+    /// Add data the producer holds after the data, without a copy, as a
+    /// segment of its own. Data of at most 1 KiB, or of the read size when
+    /// that is smaller, is copied after the own data instead, which costs
+    /// less than a segment of its own.
+    #[inline]
+    pub fn give(&mut self, data: impl Into<SharedBuffer>) {
+        let data = data.into();
+        if self.copies(data.len()) {
+            self.own.extend(&data);
+        } else {
+            self.push_shared(data);
+        }
+    }
+
+    /// Give the bytes of `data` in `range`, as [`give`](Self::give) does,
+    /// copying a small part from where it is, so that a holder of chunks
+    /// gives them without a handle of their own unless one is kept.
+    ///
+    /// # Panics
+    ///
+    /// When `range` is not within `data`.
+    #[inline]
+    pub fn give_part(&mut self, data: &SharedBuffer, range: Range<usize>) {
+        if self.copies(range.len()) {
+            self.own.extend(&data[range]);
+        } else if range == (0..data.len()) {
+            self.push_shared(data.clone());
+        } else {
+            self.push_shared(data.range(range));
+        }
+    }
+
+    /// Add `data` after the data as a segment of its own, without a copy,
+    /// whatever its length; empty data is not kept.
+    #[inline]
+    pub fn push(&mut self, data: SharedBuffer) {
+        if !data.is_empty() {
+            self.push_shared(data);
+        }
+    }
+
+    // Whether given data of `length` bytes is copied into the own storage.
+    #[inline]
+    fn copies(&self, length: usize) -> bool {
+        length <= COPIED_GIVEN.min(self.own.read_size())
+    }
+
+    // Add `data`, not empty, after the data: the own data before it stays
+    // where it is, before it.
+    #[inline]
+    fn push_shared(&mut self, data: SharedBuffer) {
+        self.shared += data.len();
+        if self.first.is_none() {
+            self.front = self.own.len();
+            self.first = Some(data);
+        } else {
+            self.push_rest(data);
+        }
+    }
+
+    // Add `data` after the first shared segment, and after the own data
+    // written since the last shared segment, which becomes a range of its
+    // own before it.
+    #[inline(never)]
+    fn push_rest(&mut self, data: SharedBuffer) {
+        let rest = self.rest.get_or_insert_with(Box::default);
+        let after = self.own.len() - self.front - rest.own;
+        if after != 0 {
+            rest.entries.push_back(Entry::Own(after));
+            rest.own += after;
+        }
+        rest.entries.push_back(Entry::Shared(data));
+        rest.used = rest.used.max(rest.entries.len());
+    }
+
+    /// Copy `bytes` after the data, into the own storage.
+    #[inline]
+    pub fn extend(&mut self, bytes: &[u8]) {
+        self.own.extend(bytes);
+    }
+
+    /// The own storage's room after the data, at most `limit` bytes, for a
+    /// read from a source or a producer to fill; mark what it wrote with
+    /// [`filled`](Self::filled).
+    #[inline]
+    pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8] {
+        self.own.spare_up_to(limit)
+    }
+
+    /// Mark the first `n` bytes of the room as data.
+    ///
+    /// # Panics
+    ///
+    /// When `n` is longer than the room offered.
+    #[inline]
+    pub fn filled(&mut self, n: usize) {
+        self.own.filled(n);
+    }
+
+    /// The own storage, for reads that lend its room or read through a
+    /// closure; its data comes after every shared segment, any own data
+    /// before or between them moving into the list as segments of their own
+    /// first, shared or copied as [`StreamBuffer::take_front`] decides. Only
+    /// add data through it: its `advance`, `take_front`, `data_mut` or
+    /// `clear` would consume or change data from the middle of the list
+    /// while shared data precedes it, so consume through the list's own
+    /// methods.
+    #[inline]
+    pub fn own_mut(&mut self) -> &mut StreamBuffer {
+        if self.front != 0 || self.rest.as_ref().is_some_and(|rest| rest.own != 0) {
+            self.settle();
+        }
+        &mut self.own
+    }
+
+    // Move the own data before or between shared segments into the list,
+    // in order, so that all the own data comes after them, in place in the
+    // queue, which keeps its room.
+    #[cold]
+    fn settle(&mut self) {
+        let front = (self.front != 0).then(|| self.own.take_front(self.front));
+        let rest = self.rest.get_or_insert_with(Box::default);
+        for entry in &mut rest.entries {
+            if let Entry::Own(length) = *entry {
+                let piece = self.own.take_front(length);
+                self.shared += piece.len();
+                *entry = Entry::Shared(piece);
+            }
+        }
+        rest.own = 0;
+        if let Some(front) = front {
+            self.shared += front.len();
+            let first = self
+                .first
+                .replace(front)
+                .expect("shared data after own data");
+            rest.entries.push_front(Entry::Shared(first));
+            rest.used = rest.used.max(rest.entries.len());
+        }
+        self.front = 0;
+    }
+
+    /// The length of the data.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.shared + self.own.len()
+    }
+
+    /// Whether there is no data.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.shared == 0 && self.own.is_empty()
+    }
+
+    /// The front segment of the data: the own data before the first shared
+    /// segment, the first shared segment, or the own data; empty when there
+    /// is no data.
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        match &self.first {
+            None => self.own.data(),
+            Some(first) if self.front == 0 => first,
+            Some(_) => &self.own.data()[..self.front],
+        }
+    }
+
+    /// The front segment, as [`data`](Self::data) gives it, or `None` when
+    /// there is no data.
+    #[inline]
+    pub fn front(&self) -> Option<&[u8]> {
+        (!self.is_empty()).then(|| self.data())
+    }
+
+    /// All the data as one contiguous slice, mutable: the own data in place,
+    /// after copying the shared segments into the own storage among it. The
+    /// own storage keeps its pool and grows as reads would; base-buffer
+    /// returns grown storage to the read size once it is no longer needed.
+    pub fn data_mut(&mut self) -> &mut [u8] {
+        if self.first.is_some() {
+            self.gather();
+        }
+        self.own.data_mut()
+    }
+
+    // Copy the shared segments into the own storage, in order among the own
+    // data, which stays in place when all of it comes before them.
+    #[cold]
+    fn gather(&mut self) {
+        let first = self.first.take().expect("shared data to gather");
+        let entries = self
+            .rest
+            .as_mut()
+            .map(|rest| {
+                rest.own = 0;
+                std::mem::take(&mut rest.entries)
+            })
+            .unwrap_or_default();
+        let front = std::mem::take(&mut self.front);
+        self.shared = 0;
+        // The own data after the front, copied aside, unless there is none.
+        let (own, mut at) = if front == self.own.len() {
+            (Vec::new(), 0)
+        } else {
+            let own = self.own.data().to_vec();
+            self.own.advance(own.len());
+            self.own.extend(&own[..front]);
+            (own, front)
+        };
+        self.own.extend(&first);
+        for entry in &entries {
+            match entry {
+                Entry::Shared(segment) => self.own.extend(segment),
+                Entry::Own(length) => {
+                    self.own.extend(&own[at..at + length]);
+                    at += length;
+                }
+            }
+        }
+        self.own.extend(&own[at..]);
+        if let Some(rest) = &mut self.rest {
+            let emptied = !entries.is_empty();
+            rest.entries = entries;
+            rest.entries.clear();
+            if emptied {
+                rest.keep_room();
+            }
+        }
+    }
+
+    /// The segments, in order: the own data before the first shared segment,
+    /// the shared segments with the ranges of own data between them, then the
+    /// own data after the last; none is empty. A writer sends them in one
+    /// vectored write, then advances past what was accepted.
+    #[inline]
+    pub fn segments(&self) -> BufferListIter<'_> {
+        self.iter()
+    }
+
+    /// The segments, in order, as [`segments`](Self::segments) gives them.
+    #[inline]
+    pub fn iter(&self) -> BufferListIter<'_> {
+        let own = self.own.data();
+        let Some(first) = &self.first else {
+            return BufferListIter {
+                front: None,
+                first: None,
+                entries: None,
+                between: &[],
+                after: (!own.is_empty()).then_some(own),
+            };
+        };
+        let (front, own) = own.split_at(self.front);
+        let rest = self.rest.as_deref().filter(|rest| !rest.entries.is_empty());
+        let (between, after) = own.split_at(rest.map_or(0, |rest| rest.own));
+        BufferListIter {
+            front: (!front.is_empty()).then_some(front),
+            first: Some(first),
+            entries: rest.map(|rest| rest.entries.iter()),
+            between,
+            after: (!after.is_empty()).then_some(after),
+        }
+    }
+
+    /// The number of segments, as [`segments`](Self::segments) gives them.
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.iter().len()
+    }
+
+    /// Fill `slices` with the segments, in order, for a borrowed vectored
+    /// write, returning how many it filled: all of them, or as many as fit.
+    pub fn fill_io_slices<'a>(&'a self, slices: &mut [IoSlice<'a>]) -> usize {
+        let mut filled = 0;
+        for (slice, segment) in slices.iter_mut().zip(self.iter()) {
+            *slice = IoSlice::new(segment);
+            filled += 1;
+        }
+        filled
+    }
+
+    /// Drop `n` bytes from the front of the data, across segments, as a
+    /// write that accepted them.
+    ///
+    /// # Panics
+    ///
+    /// When `n` is longer than the data.
+    #[inline]
+    pub fn advance(&mut self, n: usize) {
+        if self.first.is_none() {
+            self.own.advance(n);
+        } else {
+            self.advance_shared(n);
+        }
+    }
+
+    // Advance across shared segments.
+    fn advance_shared(&mut self, mut n: usize) {
+        assert!(n <= self.len(), "advancing past the data");
+        if n == self.len() {
+            // All of it, as a write that took everything does.
+            self.own.advance(self.own.len());
+            self.drop_shared();
+            return;
+        }
+        while n > 0 {
+            if self.front != 0 {
+                let from_front = n.min(self.front);
+                self.own.advance(from_front);
+                self.front -= from_front;
+                n -= from_front;
+                continue;
+            }
+            let Some(first) = &mut self.first else {
+                self.own.advance(n);
+                return;
+            };
+            if n < first.len() {
+                first.advance(n);
+                self.shared -= n;
+                return;
+            }
+            n -= first.len();
+            self.shared -= first.len();
+            self.next_shared();
+        }
+    }
+
+    // The next shared segment takes the first's place, with the own data
+    // before it, or none does.
+    #[inline]
+    fn next_shared(&mut self) {
+        self.first = None;
+        let Some(rest) = &mut self.rest else {
+            return;
+        };
+        if rest.entries.is_empty() {
+            return;
+        }
+        match rest.entries.pop_front() {
+            Some(Entry::Own(length)) => {
+                self.front = length;
+                rest.own -= length;
+                match rest.entries.pop_front() {
+                    Some(Entry::Shared(next)) => self.first = Some(next),
+                    _ => unreachable!("own data followed by a shared segment"),
+                }
+            }
+            Some(Entry::Shared(next)) => self.first = Some(next),
+            None => unreachable!("a queue found not empty"),
+        }
+        // The queue emptied as the list was consumed.
+        if rest.entries.is_empty() {
+            rest.keep_room();
+        }
+    }
+
+    // Drop every shared segment, keeping the queue's memory as `keep_room`
+    // decides.
+    #[inline]
+    fn drop_shared(&mut self) {
+        self.first = None;
+        self.front = 0;
+        self.shared = 0;
+        if let Some(rest) = &mut self.rest
+            && !rest.entries.is_empty()
+        {
+            rest.entries.clear();
+            rest.own = 0;
+            rest.keep_room();
+        }
+    }
+
+    /// Take up to `limit` bytes from the front of the data, to keep beyond
+    /// the list's next use: a shared segment, split when longer, shared
+    /// unless it is a small part of a large storage, when it is copied into a
+    /// block of its own, so that a piece kept alive keeps at most about twice
+    /// its length of storage; or the own data's front, shared or copied as
+    /// [`StreamBuffer::take_front`] decides. `None` when the list is empty or
+    /// `limit` is 0.
+    #[inline]
+    pub fn take_front(&mut self, limit: usize) -> Option<SharedBuffer> {
+        if limit == 0 {
+            return None;
+        }
+        if self.first.is_none() || self.front != 0 {
+            let piece = self.own.take_front(limit.min(match self.first {
+                None => usize::MAX,
+                Some(_) => self.front,
+            }));
+            if self.first.is_some() {
+                self.front -= piece.len();
+            }
+            return (!piece.is_empty()).then_some(piece);
+        }
+        let first = self.first.as_mut().expect("a shared segment");
+        let piece = if first.len() <= limit {
+            let piece = self.first.take().expect("a shared segment");
+            self.next_shared();
+            piece
+        } else {
+            first.split_to(limit)
+        };
+        self.shared -= piece.len();
+        if piece.is_bounded() {
+            Some(piece)
+        } else {
+            Some(SharedBuffer::copy(&piece))
+        }
+    }
+
+    /// Drop all the data, keeping the own storage and the queue's memory for
+    /// the next use while it keeps being needed, as a stream buffer keeps
+    /// grown storage.
+    #[inline]
+    pub fn clear(&mut self) {
+        if self.first.is_some() {
+            self.drop_shared();
+        }
+        self.own.clear();
+    }
+}
+
+impl From<SharedBuffer> for BufferList {
+    /// A list holding `data` without a copy, as its one shared segment,
+    /// whatever its length: with nothing to gather it with, copying a small
+    /// piece would gain nothing.
+    fn from(data: SharedBuffer) -> Self {
+        let mut list = Self::new();
+        list.push(data);
+        list
+    }
+}
+
+impl From<Vec<u8>> for BufferList {
+    /// A list holding `data` without a copy, as its one shared segment.
+    fn from(data: Vec<u8>) -> Self {
+        Self::from(SharedBuffer::from(data))
+    }
+}
+
+impl Extend<SharedBuffer> for BufferList {
+    /// Add each segment after the data, as [`push`](BufferList::push) does.
+    /// The inherent [`extend`](BufferList::extend) copies bytes, so call this
+    /// one as `Extend::extend(&mut list, segments)`, or collect segments into
+    /// a list with `FromIterator`.
+    fn extend<T: IntoIterator<Item = SharedBuffer>>(&mut self, iterator: T) {
+        for data in iterator {
+            self.push(data);
+        }
+    }
+}
+
+impl FromIterator<SharedBuffer> for BufferList {
+    fn from_iter<T: IntoIterator<Item = SharedBuffer>>(iterator: T) -> Self {
+        let mut list = Self::new();
+        Extend::extend(&mut list, iterator);
+        list
+    }
+}
+
+impl<'a> IntoIterator for &'a BufferList {
+    type Item = &'a [u8];
+    type IntoIter = BufferListIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+// `buffer(index)` walks the segments from the front, since own ranges are
+// recorded by length, so preparing every segment's vector costs the square
+// of their count; owned vectored writes of a list, which base-http does not
+// make, are the buffer model's step 3, which decides how own data is handed
+// to them.
+// SAFETY: each segment is a `SharedBuffer`, whose bytes stay where they are
+// while it is held, whatever moves, or a range of the own storage, a heap
+// block, pool slot, vector or loan whose bytes stay where they are when the
+// list moves; the list changes its segments only through `&mut self`, which
+// an operation owning it excludes.
+unsafe impl IoBufSequence for BufferList {
+    fn buffer_count(&self) -> usize {
+        self.count()
+    }
+
+    fn buffer(&self, index: usize) -> &[u8] {
+        self.iter().nth(index).expect("a segment")
+    }
+}
+
+impl std::fmt::Debug for BufferList {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// The segments of a [`BufferList`], in order, from
+/// [`iter`](BufferList::iter) or [`segments`](BufferList::segments).
+#[derive(Clone, Debug)]
+pub struct BufferListIter<'a> {
+    // Each part `None` once taken, so that a list of own data alone, as
+    // small messages leave it, never walks a queue.
+    front: Option<&'a [u8]>,
+    first: Option<&'a SharedBuffer>,
+    entries: Option<std::collections::vec_deque::Iter<'a, Entry>>,
+    // The own data the entries' ranges are, in order, from both ends.
+    between: &'a [u8],
+    after: Option<&'a [u8]>,
+}
+
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Shared(segment) => segment.fmt(formatter),
+            Self::Own(length) => write!(formatter, "Own({length})"),
+        }
+    }
+}
+
+impl<'a> BufferListIter<'a> {
+    // A segment from an entry, taking an own range from the front of the
+    // own data between, or from its back.
+    #[inline]
+    fn segment(&mut self, entry: &'a Entry, back: bool) -> &'a [u8] {
+        match entry {
+            Entry::Shared(segment) => segment,
+            Entry::Own(length) if back => {
+                let (rest, range) = self.between.split_at(self.between.len() - length);
+                self.between = rest;
+                range
+            }
+            Entry::Own(length) => {
+                let (range, rest) = self.between.split_at(*length);
+                self.between = rest;
+                range
+            }
+        }
+    }
+}
+
+impl<'a> Iterator for BufferListIter<'a> {
+    type Item = &'a [u8];
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if let Some(front) = self.front.take() {
+            return Some(front);
+        }
+        if let Some(first) = self.first.take() {
+            return Some(first);
+        }
+        if let Some(entries) = &mut self.entries {
+            if let Some(entry) = entries.next() {
+                return Some(self.segment(entry, false));
+            }
+            self.entries = None;
+        }
+        self.after.take()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let length = usize::from(self.front.is_some())
+            + usize::from(self.first.is_some())
+            + self.entries.as_ref().map_or(0, ExactSizeIterator::len)
+            + usize::from(self.after.is_some());
+        (length, Some(length))
+    }
+}
+
+impl DoubleEndedIterator for BufferListIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if let Some(after) = self.after.take() {
+            return Some(after);
+        }
+        if let Some(entries) = &mut self.entries {
+            if let Some(entry) = entries.next_back() {
+                return Some(self.segment(entry, true));
+            }
+            self.entries = None;
+        }
+        if let Some(first) = self.first.take() {
+            return Some(first);
+        }
+        self.front.take()
+    }
+}
+
+impl ExactSizeIterator for BufferListIter<'_> {}
+
+impl std::iter::FusedIterator for BufferListIter<'_> {}

@@ -8,7 +8,7 @@
 //! binary with one test, which runs the cases in turn while nothing else in
 //! the binary allocates.
 
-use base_buffer::{SharedBytes, SharedBytesList, StreamBuffer};
+use base_buffer::{BufferList, SharedBuffer, StreamBuffer};
 use base_scheduler::HeapBufferPool;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -39,7 +39,7 @@ static ALLOCATOR: Counting = Counting;
 
 // The bytes a piece taken from `buffer` by `take` keeps alive once the buffer
 // is dropped, with the piece's bytes checked.
-fn kept(mut buffer: StreamBuffer, take: impl FnOnce(&mut StreamBuffer) -> SharedBytes) -> usize {
+fn kept(mut buffer: StreamBuffer, take: impl FnOnce(&mut StreamBuffer) -> SharedBuffer) -> usize {
     let before = LIVE.load(Ordering::Relaxed);
     let piece = take(&mut buffer);
     drop(buffer);
@@ -61,9 +61,9 @@ fn a_small_piece_taken_through_a_list_keeps_little_alive() {
     let mut buffer = StreamBuffer::new();
     buffer.extend(&[7; 16 * 1024]);
     let whole = buffer.take_front(usize::MAX);
-    let mut first = SharedBytesList::new();
+    let mut first = BufferList::new();
     first.push(whole);
-    let mut second = SharedBytesList::new();
+    let mut second = BufferList::new();
     second.push(first.take_front(10).unwrap());
     let piece = second.take_front(10).unwrap();
     drop((buffer, first, second));

@@ -11,40 +11,39 @@ use std::{
     sync::Arc,
 };
 
-/// Bytes shared without copying: a handle, cheap to clone, which many owners
-/// can hold at once. The bytes are read-only while they are shared;
+/// A window of bytes shared without copying: a handle, cheap to clone, which
+/// many owners can hold at once. The bytes are read-only while they are shared;
 /// [`as_mut_slice`](Self::as_mut_slice) changes them only through a handle
 /// that is the only one.
 ///
-/// A `SharedBytes` is built without copying its bytes from a static slice, a
+/// A `SharedBuffer` is built without copying its bytes from a static slice, a
 /// `Vec<u8>` or `Box<[u8]>`, which it keeps behind an `Arc`, an `Arc<[u8]>`,
 /// an `Arc<Vec<u8>>`, any owner of bytes behind an `Arc` with
 /// [`from_owner`](Self::from_owner), or a pool's [`FrozenBuffer`] or a
 /// [`BufferSlice`] of one, which it keeps without an allocation. A
 /// [`StreamBuffer`](crate::StreamBuffer) hands out the data it holds as
-/// `SharedBytes` too, sharing its heap block or pool slot. The address and
+/// `SharedBuffer` too, sharing its heap block or pool slot. The address and
 /// length are kept beside the owner, so reading the bytes never asks the
 /// owner.
 ///
 /// It is an [`IoBuf`], so it can be sent by an owned write, and a
-/// [`SharedBytesList`](crate::SharedBytesList) of them by an owned vectored
-/// write.
+/// [`BufferList`](crate::BufferList) holding it by an owned vectored write.
 ///
 /// ```rust
-/// use base_buffer::SharedBytes;
+/// use base_buffer::SharedBuffer;
 ///
-/// let shared = SharedBytes::from(b"hello".to_vec());
+/// let shared = SharedBuffer::from(b"hello".to_vec());
 /// let clone = shared.clone();
 /// assert_eq!(&clone[..], b"hello");
-/// assert_eq!(SharedBytes::from_static(b"hello"), shared);
+/// assert_eq!(SharedBuffer::from_static(b"hello"), shared);
 /// ```
-pub struct SharedBytes {
+pub struct SharedBuffer {
     owner: Owner,
     address: BytePointer,
     length: usize,
 }
 
-/// Whoever owns a `SharedBytes`'s bytes. Moving the owner's handle does not
+/// Whoever owns a `SharedBuffer`'s bytes. Moving the owner's handle does not
 /// move the bytes, and every owner is `Send` and `Sync`.
 enum Owner {
     Static,
@@ -69,7 +68,7 @@ enum Owner {
     Foreign(#[allow(dead_code)] Arc<dyn AsRef<[u8]> + Send + Sync>),
 }
 
-impl Clone for SharedBytes {
+impl Clone for SharedBuffer {
     #[inline]
     fn clone(&self) -> Self {
         let owner = match &self.owner {
@@ -92,7 +91,7 @@ impl Clone for SharedBytes {
     }
 }
 
-impl SharedBytes {
+impl SharedBuffer {
     /// Bytes that live for the program, as a static response's.
     pub const fn from_static(bytes: &'static [u8]) -> Self {
         Self {
@@ -212,7 +211,10 @@ impl SharedBytes {
     /// When `n` is longer than the bytes.
     #[inline]
     pub fn advance(&mut self, n: usize) {
-        assert!(n <= self.length, "advancing past the end of shared bytes");
+        assert!(
+            n <= self.length,
+            "advancing past the end of a shared buffer"
+        );
         // SAFETY: within the bytes the address refers to, as just checked.
         self.address = BytePointer(unsafe { self.address.add(n) });
         self.length -= n;
@@ -232,7 +234,10 @@ impl SharedBytes {
     /// When `n` is longer than the bytes.
     #[inline]
     pub fn split_to(&mut self, n: usize) -> Self {
-        assert!(n <= self.length, "splitting past the end of shared bytes");
+        assert!(
+            n <= self.length,
+            "splitting past the end of a shared buffer"
+        );
         let mut front = self.clone();
         self.advance(n);
         front.length = n;
@@ -324,16 +329,16 @@ fn pointer(bytes: &[u8]) -> BytePointer {
 // a pool slot's cells or a foreign owner's, is never reached, so a panic
 // leaves nothing observable broken. The automatic traits are lost only
 // through those owners' types.
-impl std::panic::UnwindSafe for SharedBytes {}
-impl std::panic::RefUnwindSafe for SharedBytes {}
+impl std::panic::UnwindSafe for SharedBuffer {}
+impl std::panic::RefUnwindSafe for SharedBuffer {}
 
 // SAFETY: every owner keeps the bytes at the address alive and unchanged while
-// any `SharedBytes` holds it, and moving a `SharedBytes` moves only the owner's
+// any `SharedBuffer` holds it, and moving a `SharedBuffer` moves only the owner's
 // handle, not the bytes, so the exposed range is stable for an operation's
 // whole duration.
-unsafe impl IoBuf for SharedBytes {}
+unsafe impl IoBuf for SharedBuffer {}
 
-impl Deref for SharedBytes {
+impl Deref for SharedBuffer {
     type Target = [u8];
     #[inline]
     fn deref(&self) -> &[u8] {
@@ -341,52 +346,52 @@ impl Deref for SharedBytes {
     }
 }
 
-impl AsRef<[u8]> for SharedBytes {
+impl AsRef<[u8]> for SharedBuffer {
     #[inline]
     fn as_ref(&self) -> &[u8] {
         self.as_slice()
     }
 }
 
-impl From<Vec<u8>> for SharedBytes {
+impl From<Vec<u8>> for SharedBuffer {
     /// Keep the vector behind an `Arc`, without copying its bytes.
     fn from(bytes: Vec<u8>) -> Self {
         Self::from(Arc::new(bytes))
     }
 }
 
-impl From<Box<[u8]>> for SharedBytes {
+impl From<Box<[u8]>> for SharedBuffer {
     /// Keep the bytes behind an `Arc`, as a vector, without copying them.
     fn from(bytes: Box<[u8]>) -> Self {
         Self::from(Vec::from(bytes))
     }
 }
 
-impl From<&'static [u8]> for SharedBytes {
+impl From<&'static [u8]> for SharedBuffer {
     fn from(bytes: &'static [u8]) -> Self {
         Self::from_static(bytes)
     }
 }
 
-impl<const N: usize> From<&'static [u8; N]> for SharedBytes {
+impl<const N: usize> From<&'static [u8; N]> for SharedBuffer {
     fn from(bytes: &'static [u8; N]) -> Self {
         Self::from_static(bytes)
     }
 }
 
-impl From<&'static str> for SharedBytes {
+impl From<&'static str> for SharedBuffer {
     fn from(text: &'static str) -> Self {
         Self::from_static(text.as_bytes())
     }
 }
 
-impl From<String> for SharedBytes {
+impl From<String> for SharedBuffer {
     fn from(text: String) -> Self {
         Self::from(text.into_bytes())
     }
 }
 
-impl From<Arc<[u8]>> for SharedBytes {
+impl From<Arc<[u8]>> for SharedBuffer {
     fn from(bytes: Arc<[u8]>) -> Self {
         let (address, length) = (pointer(&bytes), bytes.len());
         Self {
@@ -397,7 +402,7 @@ impl From<Arc<[u8]>> for SharedBytes {
     }
 }
 
-impl From<Arc<Vec<u8>>> for SharedBytes {
+impl From<Arc<Vec<u8>>> for SharedBuffer {
     fn from(bytes: Arc<Vec<u8>>) -> Self {
         let (address, length) = (pointer(&bytes), bytes.len());
         Self {
@@ -408,12 +413,12 @@ impl From<Arc<Vec<u8>>> for SharedBytes {
     }
 }
 
-impl From<FrozenBuffer> for SharedBytes {
+impl From<FrozenBuffer> for SharedBuffer {
     /// Keep the frozen view, without an allocation. Its own range is taken as
     /// the storage it keeps alive, since a frozen buffer does not tell the
     /// size of the slot behind it: a view of a small part of a large slot
     /// keeps the whole slot alive, and retention is bounded only relative to
-    /// the view, so [`SharedBytesList::take_front`](crate::SharedBytesList::take_front)
+    /// the view, so [`BufferList::take_front`](crate::BufferList::take_front)
     /// shares any piece of at least half of it.
     fn from(frozen: FrozenBuffer) -> Self {
         let (address, length) = (pointer(frozen.as_ref()), frozen.as_ref().len());
@@ -428,7 +433,7 @@ impl From<FrozenBuffer> for SharedBytes {
     }
 }
 
-impl From<BufferSlice<FrozenBuffer>> for SharedBytes {
+impl From<BufferSlice<FrozenBuffer>> for SharedBuffer {
     /// Keep the view's frozen buffer and its range, without an allocation.
     /// The frozen buffer's whole range is taken as the storage it keeps
     /// alive, though the slot behind it may be larger, as for a
@@ -445,21 +450,21 @@ impl From<BufferSlice<FrozenBuffer>> for SharedBytes {
     }
 }
 
-impl Default for SharedBytes {
+impl Default for SharedBuffer {
     fn default() -> Self {
         Self::from_static(&[])
     }
 }
 
-impl PartialEq for SharedBytes {
+impl PartialEq for SharedBuffer {
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl Eq for SharedBytes {}
+impl Eq for SharedBuffer {}
 
-impl Hash for SharedBytes {
+impl Hash for SharedBuffer {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_slice().hash(state);
     }
@@ -468,13 +473,13 @@ impl Hash for SharedBytes {
 macro_rules! symmetric_eq {
     ($($other:ty),*) => {
         $(
-            impl PartialEq<$other> for SharedBytes {
+            impl PartialEq<$other> for SharedBuffer {
                 fn eq(&self, other: &$other) -> bool {
                     self.as_slice() == &other[..]
                 }
             }
-            impl PartialEq<SharedBytes> for $other {
-                fn eq(&self, other: &SharedBytes) -> bool {
+            impl PartialEq<SharedBuffer> for $other {
+                fn eq(&self, other: &SharedBuffer) -> bool {
                     &self[..] == other.as_slice()
                 }
             }
@@ -484,28 +489,28 @@ macro_rules! symmetric_eq {
 
 symmetric_eq!([u8], &[u8], Vec<u8>);
 
-impl<const N: usize> PartialEq<[u8; N]> for SharedBytes {
+impl<const N: usize> PartialEq<[u8; N]> for SharedBuffer {
     fn eq(&self, other: &[u8; N]) -> bool {
         self.as_slice() == &other[..]
     }
 }
 
-impl<const N: usize> PartialEq<&[u8; N]> for SharedBytes {
+impl<const N: usize> PartialEq<&[u8; N]> for SharedBuffer {
     fn eq(&self, other: &&[u8; N]) -> bool {
         self.as_slice() == &other[..]
     }
 }
 
-impl<const N: usize> PartialEq<SharedBytes> for [u8; N] {
-    fn eq(&self, other: &SharedBytes) -> bool {
+impl<const N: usize> PartialEq<SharedBuffer> for [u8; N] {
+    fn eq(&self, other: &SharedBuffer) -> bool {
         &self[..] == other.as_slice()
     }
 }
 
-impl fmt::Debug for SharedBytes {
+impl fmt::Debug for SharedBuffer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_tuple("SharedBytes")
+            .debug_tuple("SharedBuffer")
             .field(&self.as_slice())
             .finish()
     }
