@@ -17,6 +17,8 @@ const KEPT: usize = 8;
 // A queue's memory past twice `KEPT` is returned, as a stream buffer's grown
 // storage is, once `SHRINK_AFTER` emptyings in a row needed no more than half
 // of it, and whenever the queue empties when it is larger than `KEPT_LIMIT`.
+// Unit tests in this crate see the stream buffer's smaller test limit, 64
+// KiB, a queue of 1,024 entries; the integration tests see 4 MiB.
 use crate::stream_buffer::{KEPT_LIMIT, SHRINK_AFTER};
 
 /// An ordered list of segments a writer fills and a consumer sends: shared
@@ -94,11 +96,12 @@ struct Rest {
 }
 
 impl Rest {
-    // As the queue empties, keep its memory while it keeps being needed: an
-    // emptying that held more than half of it, or a queue of no more than
-    // twice `KEPT`, keeps it all. Past `KEPT_LIMIT` it returns to `KEPT` at
-    // once; otherwise after `SHRINK_AFTER` emptyings in a row that held no
-    // more than half of it, to the most entries any of them held. A list
+    // As the queue empties, keep its memory while it keeps being needed.
+    // Past `KEPT_LIMIT` it returns to `KEPT` at once, however much that
+    // emptying held. Otherwise an emptying that held more than half of it,
+    // or a queue of no more than twice `KEPT`, keeps it all, and after
+    // `SHRINK_AFTER` emptyings in a row that held no more than half of it,
+    // it returns to the most entries any of them held, and at least `KEPT`. A list
     // batching the same number of messages each round, written out at once
     // or in parts, so allocates nothing once warm, nor one whose batches vary
     // while one needing more than half the room comes at least every

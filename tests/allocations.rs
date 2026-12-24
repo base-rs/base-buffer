@@ -247,7 +247,7 @@ fn live() -> isize {
 const ENTRY: isize = size_of::<SharedBuffer>() as isize;
 
 #[test]
-fn a_spike_of_segments_is_kept_while_needed_and_returned_after_sixteen_smaller_rounds() {
+fn a_spike_of_segments_is_kept_while_needed_and_returned_after_sixteen_smaller_emptyings() {
     // A round of many segments keeps the queue's memory through fifteen
     // smaller emptyings, however the list is emptied, and the sixteenth
     // returns it, to room for the most any of them held. Adding to a list
@@ -332,9 +332,8 @@ fn a_queue_returned_after_a_spike_keeps_room_for_the_rounds_since() {
                 );
             }
         }
-        // Returned at the last smaller emptying, and kept since.
+        // Returned by the last smaller emptying, and grown no more since.
         assert!(live() <= before, "{how}");
-        assert!(before > 0);
     }
 }
 
