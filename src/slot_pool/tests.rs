@@ -271,3 +271,15 @@ fn a_waiter_arriving_during_a_transition_waits_for_it() {
     assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
     assert_eq!(flags(&pool), [false]);
 }
+
+// The count of waiters stays below `CHANGING`; a debug build checks it.
+#[test]
+#[cfg(debug_assertions)]
+fn counting_a_waiter_past_the_count_s_bits_fails_a_debug_assertion() {
+    let pool = SlotPool::new(1, 8).unwrap();
+    pool.0.waiters.store(CHANGING - 1, Ordering::Relaxed);
+    let result = catch_unwind(AssertUnwindSafe(|| pool.0.change_waiters(true)));
+    assert!(result.is_err());
+    assert_eq!(pool.0.waiters.load(Ordering::Relaxed), CHANGING - 1);
+    pool.0.waiters.store(0, Ordering::Relaxed);
+}

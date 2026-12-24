@@ -194,9 +194,14 @@ impl Drop for Pool {
 // is counted, every availability word is flagged, so that each return
 // notifies.
 //
-// The count needs no limit: each waiter counted is a pinned future, which
-// keeps its memory until it is dropped, forgotten or not, so there can never
-// be as many as the count's bits allow.
+// The count needs no limit, only a debug assertion: a waiter is counted from
+// inside a pinned future, whose memory Pin keeps from reuse until it is
+// dropped, so a waiter counted forever is a future leaked with its memory.
+// At 96 bytes for this future, and 232 for base-scheduler's around it, the
+// address space holds fewer than 2^58 on any 64-bit target and 2^29 on a
+// 32-bit one, far below `CHANGING` at 2^63 or 2^31. The slab's reader count
+// is different: `mem::forget(shared.clone())` raises it without keeping any
+// memory, so `Slab::retain` guards it, undoing its increment and panicking.
 struct Waiting<'a>(&'a Pool);
 
 impl<'a> Waiting<'a> {
@@ -231,7 +236,10 @@ impl Pool {
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                     (count & CHANGING == 0).then(|| match count {
                         _ if count == edge => CHANGING,
-                        _ if arriving => count + 1,
+                        _ if arriving => {
+                            debug_assert!(count + 1 < CHANGING, "too many waiters counted");
+                            count + 1
+                        }
                         _ => count - 1,
                     })
                 });
