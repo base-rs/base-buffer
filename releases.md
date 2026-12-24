@@ -1,5 +1,13 @@
 # Releases
 
+## Unreleased
+
+**Breaking changes**
+
+- `SharedBytes` is renamed `SharedBuffer`, with the same methods; rename uses of `base_buffer::SharedBytes` to `base_buffer::SharedBuffer`. ([#9](https://github.com/base-rs/base-buffer/pull/9))
+- `SharedBytesList` and `SharedBytesListIter` are replaced by `BufferList` and `BufferListIter`, which keep the list's `new`, `push`, `len`, `is_empty`, `count`, `front`, `iter`, `fill_io_slices`, `advance`, `take_front`, `clear`, `Extend<SharedBuffer>` and `FromIterator<SharedBuffer>`, and add the writer's own storage, with `with_read_size`, `with_pool`, `extend`, `spare_up_to`, `filled`, `own_mut`, `give`, `give_part`, `data`, `data_mut` and `segments`; `BufferList` is not `Clone`. Rename the types; call `Extend::extend(&mut list, segments)` where `list.extend(segments)` added shared buffers, since the inherent `extend` copies bytes; and clone the segments rather than the list where a list was cloned. ([#9](https://github.com/base-rs/base-buffer/pull/9))
+- `StreamBuffer::fence(piece, prefix)` becomes `fence(piece)`, which writes no prefix and returns whether it fenced the piece rather than an `Option<usize>`; drop the prefix argument, and write any header as own data before the piece instead. ([#9](https://github.com/base-rs/base-buffer/pull/9))
+
 ## v0.2.0
 
 **Breaking changes**
