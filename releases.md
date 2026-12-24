@@ -1,12 +1,19 @@
 # Releases
 
-## Unreleased
+## v0.3.0
 
 **Breaking changes**
 
 - `SharedBytes` is renamed `SharedBuffer`, with the same methods; rename uses of `base_buffer::SharedBytes` to `base_buffer::SharedBuffer`. ([#9](https://github.com/base-rs/base-buffer/pull/9))
 - `SharedBytesList` and `SharedBytesListIter` are replaced by `BufferList` and `BufferListIter`, which keep the list's `new`, `push`, `len`, `is_empty`, `count`, `front`, `iter`, `fill_io_slices`, `advance`, `take_front`, `clear`, `Extend<SharedBuffer>` and `FromIterator<SharedBuffer>`, and add the writer's own storage, with `with_read_size`, `with_pool`, `extend`, `spare_up_to`, `filled`, `own_mut`, `give`, `give_part`, `data`, `data_mut` and `segments`; `BufferList` is not `Clone`. Rename the types; call `Extend::extend(&mut list, segments)` where `list.extend(segments)` added shared buffers, since the inherent `extend` copies bytes; and clone the segments rather than the list where a list was cloned. ([#9](https://github.com/base-rs/base-buffer/pull/9))
 - `StreamBuffer::fence(piece, prefix)` becomes `fence(piece)`, which writes no prefix and returns whether it fenced the piece rather than an `Option<usize>`; drop the prefix argument, and write any header as own data before the piece instead. ([#9](https://github.com/base-rs/base-buffer/pull/9))
+
+**Changes**
+
+- Curate the next release's breaking changes, and lock bake-releases 0.3.13, which reads a curated list. ([#10](https://github.com/base-rs/base-buffer/pull/10))
+- Replace SharedBytesList with BufferList, an ordered list that keeps a writer's own data as ranges anywhere among shared buffers, and rename SharedBytes to SharedBuffer. ([#9](https://github.com/base-rs/base-buffer/pull/9))
+- Record the accepted buffer model, with segments framed in their headroom, a list keeping the writer's own data as ranges, room declared from below and base-buffer as the bottom crate, and the measurements that settled it. ([#8](https://github.com/base-rs/base-buffer/pull/8))
+- Record the future direction of pooled storage that is shared and returned to its pool. ([#6](https://github.com/base-rs/base-buffer/pull/6))
 
 ## v0.2.0
 
