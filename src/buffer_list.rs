@@ -96,20 +96,19 @@ struct Rest {
 }
 
 impl Rest {
-    // As the queue empties, keep its memory while it keeps being needed.
-    // Past `KEPT_LIMIT` it returns to `KEPT` at once, however much that
-    // emptying held. Otherwise an emptying that held more than half of it,
-    // or a queue of no more than twice `KEPT`, keeps it all, and after
-    // `SHRINK_AFTER` emptyings in a row that held no more than half of it,
-    // it returns to the most entries any of them held, and at least `KEPT`. A list
-    // batching the same number of messages each round, written out at once
-    // or in parts, so allocates nothing once warm, nor one whose batches vary
-    // while one needing more than half the room comes at least every
-    // `SHRINK_AFTER` emptyings; one that held many once gives them back
-    // after that many smaller emptyings. Counted by emptying, not by round:
-    // a round that adds to the list after its queue emptied empties it
-    // twice. Called only as the queue goes from holding entries to holding
-    // none.
+    // As the queue empties, keep its memory while it keeps being needed. Past
+    // `KEPT_LIMIT` it returns to `KEPT` at once, however much that emptying
+    // held. Otherwise an emptying that held more than half of it, or a queue
+    // of no more than twice `KEPT`, keeps it all, and after `SHRINK_AFTER`
+    // emptyings in a row that held no more than half of it, it returns to the
+    // most entries any of them held, and at least `KEPT`. A list batching the
+    // same number of messages each round, written out at once or in parts, so
+    // allocates nothing once warm, nor one whose batches vary while one
+    // needing more than half the room comes at least every `SHRINK_AFTER`
+    // emptyings; one that held many once gives them back after that many
+    // smaller emptyings. Counted by emptying, not by round: a round that adds
+    // to the list after its queue emptied empties it twice. Called only as the
+    // queue goes from holding entries to holding none.
     #[cold]
     fn keep_room(&mut self) {
         let used = std::mem::take(&mut self.used);
