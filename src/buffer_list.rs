@@ -1,9 +1,12 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use crate::{IoBufSequence, Provider};
 use crate::{SharedBuffer, StreamBuffer};
-use base_scheduler::{HeapBufferPool, IoBufSequence};
-use std::{collections::VecDeque, io::IoSlice, ops::Range};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use core::ops::Range;
+#[cfg(feature = "std")]
+use std::io::IoSlice;
 
 // Given data of at most this many bytes is copied into the own storage: a
 // segment of its own, with its handle in the list, dropped after the write
@@ -111,7 +114,7 @@ impl Rest {
     // queue goes from holding entries to holding none.
     #[cold]
     fn keep_room(&mut self) {
-        let used = std::mem::take(&mut self.used);
+        let used = core::mem::take(&mut self.used);
         let capacity = self.entries.capacity();
         if capacity.saturating_mul(size_of::<Entry>()) > KEPT_LIMIT {
             self.entries.shrink_to(KEPT);
@@ -167,10 +170,10 @@ impl BufferList {
         }
     }
 
-    /// Take the own storage from `pool`'s slots when one is free and large
-    /// enough, and from the heap otherwise.
-    pub fn with_pool(mut self, pool: HeapBufferPool) -> Self {
-        self.own = std::mem::take(&mut self.own).with_pool(pool);
+    /// Take the own storage from `provider`'s slots when one is free and
+    /// large enough, and from the heap otherwise.
+    pub fn with_provider(mut self, provider: impl Provider) -> Self {
+        self.own = core::mem::take(&mut self.own).with_provider(provider);
         self
     }
 
@@ -368,10 +371,10 @@ impl BufferList {
             .as_mut()
             .map(|rest| {
                 rest.own = 0;
-                std::mem::take(&mut rest.entries)
+                core::mem::take(&mut rest.entries)
             })
             .unwrap_or_default();
-        let front = std::mem::take(&mut self.front);
+        let front = core::mem::take(&mut self.front);
         self.shared = 0;
         // The own data after the front, copied aside, unless there is none.
         let (own, mut at) = if front == self.own.len() {
@@ -445,6 +448,8 @@ impl BufferList {
 
     /// Fill `slices` with the segments, in order, for a borrowed vectored
     /// write, returning how many it filled: all of them, or as many as fit.
+    /// Only with the `std` feature, which has `IoSlice`.
+    #[cfg(feature = "std")]
     pub fn fill_io_slices<'a>(&'a self, slices: &mut [IoSlice<'a>]) -> usize {
         let mut filled = 0;
         for (slice, segment) in slices.iter_mut().zip(self.iter()) {
@@ -662,8 +667,8 @@ unsafe impl IoBufSequence for BufferList {
     }
 }
 
-impl std::fmt::Debug for BufferList {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for BufferList {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter.debug_list().entries(self.iter()).finish()
     }
 }
@@ -676,14 +681,14 @@ pub struct BufferListIter<'a> {
     // small messages leave it, never walks a queue.
     front: Option<&'a [u8]>,
     first: Option<&'a SharedBuffer>,
-    entries: Option<std::collections::vec_deque::Iter<'a, Entry>>,
+    entries: Option<alloc::collections::vec_deque::Iter<'a, Entry>>,
     // The own data the entries' ranges are, in order, from both ends.
     between: &'a [u8],
     after: Option<&'a [u8]>,
 }
 
-impl std::fmt::Debug for Entry {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Entry {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Shared(segment) => segment.fmt(formatter),
             Self::Own(length) => write!(formatter, "Own({length})"),
@@ -763,4 +768,4 @@ impl DoubleEndedIterator for BufferListIter<'_> {
 
 impl ExactSizeIterator for BufferListIter<'_> {}
 
-impl std::iter::FusedIterator for BufferListIter<'_> {}
+impl core::iter::FusedIterator for BufferListIter<'_> {}

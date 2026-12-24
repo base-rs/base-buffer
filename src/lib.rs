@@ -16,19 +16,65 @@
 //!   vectored write sends in one transfer: shared buffers, and the writer's
 //!   own data, written into storage of the list's own, anywhere among them.
 //!
+//!
+//! Beneath them, the crate holds what owned I/O and pooled storage need,
+//! which base-scheduler re-exports:
+//!
+//! - [`IoBuf`], [`IoBufMut`], [`IoBufSequence`] and [`IoBufSequenceMut`] are
+//!   the contract for storage an operation owns until it retires, with
+//!   [`BufferSlice`], an owned range of any of it, and [`ReceiveBuffer`], a
+//!   received buffer that can be shared.
+//! - [`SlotPool`] is a bounded pool of fixed-size slots in one slab, which
+//!   lends them as [`BufferLease`]s, unique and writable, shared as
+//!   [`SharedLease`]s. A [`Provider`] gives stream buffers and lists a pool's
+//!   slots to take their storage from.
+//!
 //! The scheduler's primitives, `read_into`, owned reads and its buffer pool,
 //! stay simple and unopinionated; when to share and when to copy is this
 //! crate's policy. See `design/buffers.md` for the decisions.
+//!
+//! The crate is `no_std` with `alloc`. Its `std` feature, on by default, adds
+//! what only `std` has: the prepared I/O vectors of
+//! [`IoBufSequence::io_slices`], [`IoBufSequenceMut::io_slices_mut`] and
+//! [`BufferList::fill_io_slices`], the conversion of [`PoolOptionsError`]
+//! into `std::io::Error`, and `std`'s waking of waiting acquirers.
 
+#![no_std]
 #![warn(missing_docs)]
 
+extern crate alloc;
+#[cfg(any(feature = "std", test))]
+extern crate std;
+
 mod block;
+mod buffer_lease;
 mod buffer_list;
+mod buffer_pool_options;
+mod buffer_slice;
+mod io_buf;
+mod io_buf_mut;
+mod io_buf_sequence;
+mod io_buf_sequence_mut;
+mod provider;
+mod receive_buffer;
 mod shared_buffer;
+mod shared_lease;
+mod slot_pool;
 mod stream_buffer;
 
+pub use buffer_lease::BufferLease;
 pub use buffer_list::{BufferList, BufferListIter};
+pub use buffer_pool_options::{BufferPoolOptions, PoolOptionsError};
+pub use buffer_slice::BufferSlice;
+pub use io_buf::IoBuf;
+pub use io_buf_mut::IoBufMut;
+pub use io_buf_sequence::IoBufSequence;
+pub use io_buf_sequence_mut::IoBufSequenceMut;
+pub use provider::Provider;
+pub use receive_buffer::ReceiveBuffer;
 pub use shared_buffer::SharedBuffer;
+pub use shared_lease::SharedLease;
+pub use slot_pool::SlotPool;
 pub use stream_buffer::{StreamBuffer, StreamBufferLoan};
 
 /// Compiles and runs the readme examples as doctests.

@@ -8,8 +8,8 @@
 //! binary with one test, which runs the cases in turn while nothing else in
 //! the binary allocates.
 
+use base_buffer::SlotPool;
 use base_buffer::{BufferList, SharedBuffer, StreamBuffer};
-use base_scheduler::HeapBufferPool;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering},
@@ -73,8 +73,8 @@ fn a_small_piece_taken_through_a_list_keeps_little_alive() {
 }
 
 fn a_small_pooled_piece_holds_no_slot() {
-    let pool = HeapBufferPool::new(1, StreamBuffer::READ_SIZE).unwrap();
-    let mut buffer = StreamBuffer::new().with_pool(pool.clone());
+    let pool = SlotPool::new(1, StreamBuffer::READ_SIZE).unwrap();
+    let mut buffer = StreamBuffer::new().with_provider(pool.clone());
     buffer.extend(&[7; 3]);
     let piece = buffer.take_front(3);
     buffer.clear();

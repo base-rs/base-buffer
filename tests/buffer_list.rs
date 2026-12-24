@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use base_buffer::{BufferList, SharedBuffer, StreamBuffer};
-use base_scheduler::{HeapBufferPool, IoBufSequence};
+use base_buffer::{IoBufSequence, SlotPool};
 use std::{
     io::IoSlice,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -118,7 +118,7 @@ fn taking_shares_or_copies_by_what_the_piece_keeps_alive() {
 
 #[test]
 fn small_parts_of_pool_slots_are_copied() {
-    let pool = HeapBufferPool::new(1, 4096).unwrap();
+    let pool = SlotPool::new(1, 4096).unwrap();
     let frozen = pool.try_acquire().unwrap().freeze();
     let mut list = BufferList::new();
     list.push(SharedBuffer::from(frozen.clone()));
@@ -377,7 +377,7 @@ fn small_given_pieces_are_copied_and_large_ones_kept() {
     // From shared data or a vector, one segment whatever its length.
     assert_eq!(BufferList::from(b"ab".to_vec()).count(), 1);
     assert!(BufferList::default().is_empty());
-    let pooled = BufferList::new().with_pool(HeapBufferPool::new(1, 64).unwrap());
+    let pooled = BufferList::new().with_provider(SlotPool::new(1, 64).unwrap());
     assert!(pooled.is_empty());
 }
 

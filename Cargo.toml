@@ -5,15 +5,20 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/base-rs/base-buffer"
-description = "Reusable stream buffers and shared bytes for protocols built on Base scheduler capabilities"
+description = "Stream buffers, shared bytes, pooled slots and the owned-I/O traits beneath Base scheduler capabilities"
 documentation = "https://docs.rs/base-buffer"
 readme = "readme.md"
-keywords = ["buffer", "bytes", "io", "zero-copy", "async"]
-categories = ["network-programming", "data-structures", "memory-management"]
+keywords = ["buffer", "bytes", "io", "zero-copy", "no-std"]
+categories = ["network-programming", "data-structures", "memory-management", "no-std"]
 include = ["src/**", "tests/**", "design/**", "Cargo.toml", "readme.md", "license.md", "releases.md"]
 
+[features]
+default = ["std"]
+# What only `std` has: prepared I/O vectors, `io::Error`, and `std`'s waking.
+std = ["event-listener/std"]
+
 [dependencies]
-base-scheduler = "0.7"
+event-listener = { version = "5.4.2", default-features = false }
 
 [dev-dependencies]
 futures-lite = "2.6.1"

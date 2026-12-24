@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use base_buffer::SharedBuffer;
-use base_scheduler::{HeapBufferPool, IoBuf};
+use base_buffer::{IoBuf, SlotPool};
 use std::{
     ops::Bound,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -169,7 +169,7 @@ fn shared_buffers_hash_and_compare_as_their_bytes_either_way() {
 
 #[test]
 fn pool_views_are_kept_without_a_copy_and_are_never_mutable() {
-    let pool = HeapBufferPool::new(1, 16).unwrap();
+    let pool = SlotPool::new(1, 16).unwrap();
     let mut lease = pool.try_acquire().unwrap();
     lease.as_mut().copy_from_slice(&[3; 16]);
     let frozen = lease.freeze();

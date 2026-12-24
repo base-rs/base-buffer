@@ -2,7 +2,12 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::*;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{
+    format,
+    panic::{AssertUnwindSafe, catch_unwind},
+    vec,
+    vec::Vec,
+};
 
 // A small read size, so tests reach every case quickly; twice the floor, so
 // that a piece of half the storage is shared.
@@ -34,8 +39,8 @@ fn shares(buffer: &StreamBuffer, piece: &SharedBuffer) -> bool {
     address >= start && address < start + buffer.capacity()
 }
 
-fn pool(slots: usize) -> HeapBufferPool {
-    HeapBufferPool::new(slots, R).unwrap()
+fn pool(slots: usize) -> SlotPool {
+    SlotPool::new(slots, R).unwrap()
 }
 
 #[test]
@@ -351,7 +356,7 @@ fn a_loan_outlives_its_buffer_and_moves_to_another() {
 #[test]
 fn pooled_storage_shares_into_the_slot_and_reclaims_it() {
     let pool = pool(2);
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool.clone());
     read(&mut buffer, &vec![1; R]);
     assert!(matches!(buffer.storage, Storage::Lease(..)));
     assert_eq!(buffer.capacity(), R);
@@ -383,16 +388,16 @@ fn pooled_storage_shares_into_the_slot_and_reclaims_it() {
 fn pooled_buffers_fall_back_to_the_heap() {
     let pool = pool(1);
     let held = pool.try_acquire().unwrap();
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool.clone());
     read(&mut buffer, b"heap");
     assert!(matches!(buffer.storage, Storage::Block(_)));
     drop(held);
     // Too large for a slot.
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool.clone());
     buffer.reserve(R + 1);
     assert!(matches!(buffer.storage, Storage::Block(_)));
     // A reclaimed slot too small for the room moves to the heap.
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool);
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool);
     read(&mut buffer, b"slot");
     buffer.advance(4);
     buffer.reserve(R * 2);
@@ -402,7 +407,7 @@ fn pooled_buffers_fall_back_to_the_heap() {
 #[test]
 fn pooled_loans_take_the_lease_and_give_it_back() {
     let pool = pool(2);
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool.clone());
     read(&mut buffer, &vec![1; SHARE_FLOOR + 8]);
     let loan = buffer.lend_up_to(16);
     assert!(matches!(buffer.storage, Storage::Lent(..)));
@@ -479,11 +484,11 @@ impl Random {
 
 // Random operations against a model of the data, checking that the data,
 // every kept piece and every loan's room stay intact.
-fn model_check(seed: u64, steps: usize, pool: Option<HeapBufferPool>) {
+fn model_check(seed: u64, steps: usize, pool: Option<SlotPool>) {
     let mut random = Random(seed);
     let mut buffer = StreamBuffer::with_read_size(R);
     if let Some(pool) = pool {
-        buffer = buffer.with_pool(pool);
+        buffer = buffer.with_provider(pool);
     }
     let mut model: Vec<u8> = Vec::new();
     let mut held: Vec<(SharedBuffer, Vec<u8>)> = Vec::new();
@@ -608,12 +613,12 @@ fn random_operations_keep_data_pieces_and_loans_intact() {
 fn a_slot_keeps_its_size_when_the_pool_changes() {
     // A slot from a small pool stays that size however large the buffer's
     // next pool's slots are.
-    let small = HeapBufferPool::new(1, 64).unwrap();
-    let large = HeapBufferPool::new(1, 4096).unwrap();
-    let mut buffer = StreamBuffer::with_read_size(64).with_pool(small.clone());
+    let small = SlotPool::new(1, 64).unwrap();
+    let large = SlotPool::new(1, 4096).unwrap();
+    let mut buffer = StreamBuffer::with_read_size(64).with_provider(small.clone());
     buffer.extend(b"x");
     assert!(matches!(buffer.storage, Storage::Lease(..)));
-    let mut buffer = buffer.with_pool(large.clone());
+    let mut buffer = buffer.with_provider(large.clone());
     assert_eq!(buffer.capacity(), 64);
     buffer.advance(1);
     buffer.set_read_size(4000);
@@ -626,10 +631,10 @@ fn a_slot_keeps_its_size_when_the_pool_changes() {
     assert!(small.try_acquire().is_some());
     assert!(large.try_acquire().is_none());
     // A lent slot keeps its size too.
-    let mut buffer = StreamBuffer::with_read_size(32).with_pool(small.clone());
+    let mut buffer = StreamBuffer::with_read_size(32).with_provider(small.clone());
     buffer.extend(b"y");
     let loan = buffer.lend_up_to(8);
-    let buffer = buffer.with_pool(large.clone());
+    let buffer = buffer.with_provider(large.clone());
     assert_eq!(buffer.capacity(), 64);
     drop((loan, buffer));
 }
@@ -638,11 +643,11 @@ fn a_slot_keeps_its_size_when_the_pool_changes() {
 fn filled_never_marks_more_than_the_room_offered() {
     // A slot holding an earlier tenant's bytes.
     let pool = pool(1);
-    let mut earlier = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    let mut earlier = StreamBuffer::with_read_size(R).with_provider(pool.clone());
     earlier.spare().fill(b'S');
     earlier.filled(R);
     earlier.clear();
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool);
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool);
     let reported = catch_unwind(AssertUnwindSafe(|| {
         buffer.try_read_from(5, |_| Ok::<_, ()>(20))
     }));
@@ -692,7 +697,7 @@ fn accumulated_data_moves_a_logarithmic_number_of_times() {
 #[test]
 fn a_slot_is_written_only_within_its_lease() {
     let pool = pool(2);
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool.clone());
     read(&mut buffer, b"head");
     let loan = buffer.lend_up_to(8);
     // While lent, changing the data moves it out of the slot's front view.
@@ -705,7 +710,7 @@ fn a_slot_is_written_only_within_its_lease() {
     assert_eq!(buffer.data(), b"Headtail");
     // Restored in place, data before the lease's range moves before it is
     // changed.
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool.clone());
     read(&mut buffer, b"head");
     let loan = buffer.lend_up_to(8);
     let (n, loan) = owned_read(loan, b"tail");
@@ -724,7 +729,7 @@ fn a_slot_is_written_only_within_its_lease() {
 #[test]
 fn a_lease_compacts_its_data_within_its_range() {
     let pool = pool(1);
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool);
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool);
     read(&mut buffer, &vec![1; R]);
     // A shared piece keeps the slot's front; the rest is advanced over.
     let piece = buffer.take_front(SHARE_FLOOR);
@@ -742,7 +747,7 @@ fn a_lease_compacts_its_data_within_its_range() {
 #[test]
 fn clearing_a_lent_buffer_releases_its_slot() {
     let pool = pool(1);
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool.clone());
     read(&mut buffer, b"data");
     let loan = buffer.lend_up_to(8);
     buffer.clear();
@@ -750,7 +755,7 @@ fn clearing_a_lent_buffer_releases_its_slot() {
     drop(loan);
     assert!(pool.try_acquire().is_some());
     // A loan restored after clearing is copied into new storage.
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool);
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool);
     let loan = buffer.lend_up_to(8);
     buffer.clear();
     let (n, loan) = owned_read(loan, b"late");
@@ -785,7 +790,7 @@ fn every_change_withdraws_the_room_offered() {
 #[test]
 fn changing_no_data_while_lent_keeps_the_loan_in_place() {
     let pool = pool(1);
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool);
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool);
     read(&mut buffer, b"x");
     buffer.advance(1);
     let loan = buffer.lend_up_to(4);
@@ -895,19 +900,19 @@ fn an_adopted_vector_shares_lends_and_is_reclaimed() {
 #[test]
 fn adopting_releases_a_pool_slot_and_a_lent_one() {
     let pool = pool(1);
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool.clone());
     read(&mut buffer, b"x");
     buffer.advance(1);
     buffer.adopt(b"vector".to_vec());
     assert_eq!(buffer.data(), b"vector");
     // The slot is free again for another buffer.
-    let mut other = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    let mut other = StreamBuffer::with_read_size(R).with_provider(pool.clone());
     read(&mut other, b"y");
     assert!(matches!(other.storage, Storage::Lease(..)));
     drop(other);
     // A lent slot's loan, restored after the buffer took a vector, is copied.
     buffer.clear();
-    let mut buffer = StreamBuffer::with_read_size(R).with_pool(pool);
+    let mut buffer = StreamBuffer::with_read_size(R).with_provider(pool);
     let loan = buffer.lend_up_to(4);
     buffer.adopt(b"v".to_vec());
     let (n, loan) = owned_read(loan, b"lent");
@@ -973,7 +978,7 @@ fn a_buffer_over_a_loan_commits_in_place() {
     for pooled in [false, true] {
         let mut input = StreamBuffer::with_read_size(R);
         if pooled {
-            input = input.with_pool(pool(1));
+            input = input.with_provider(pool(1));
         }
         read(&mut input, b"checked");
         // Lending makes room first, which may move the data.
@@ -1080,7 +1085,7 @@ fn a_buffer_lent_to_again_and_again_commits_in_place() {
     for storage in ["heap", "pool", "vector"] {
         let mut input = StreamBuffer::with_read_size(R);
         match storage {
-            "pool" => input = input.with_pool(HeapBufferPool::new(1, 4 * R).unwrap()),
+            "pool" => input = input.with_provider(SlotPool::new(1, 4 * R).unwrap()),
             "vector" => {
                 // An empty vector is dropped, so one byte is adopted with
                 // it, then consumed.
@@ -1093,7 +1098,7 @@ fn a_buffer_lent_to_again_and_again_commits_in_place() {
             _ => {}
         }
         // What the target held before is dropped, pool and data with it.
-        let mut lent = StreamBuffer::with_read_size(1).with_pool(pool(1));
+        let mut lent = StreamBuffer::with_read_size(1).with_provider(pool(1));
         read(&mut lent, b"stale");
         let mut expected = Vec::new();
         for round in 0..4u8 {
@@ -1164,8 +1169,8 @@ fn restoring_from_a_buffer_not_holding_its_data_at_the_loan_refuses_it() {
 #[test]
 fn a_pooled_loan_restored_from_a_buffer_gives_the_lease_back() {
     // A slot with room for the data and the loan.
-    let pool = HeapBufferPool::new(1, 4 * R).unwrap();
-    let mut input = StreamBuffer::with_read_size(R).with_pool(pool.clone());
+    let pool = SlotPool::new(1, 4 * R).unwrap();
+    let mut input = StreamBuffer::with_read_size(R).with_provider(pool.clone());
     read(&mut input, b"checked");
     let mut lent = StreamBuffer::new();
     input.lend_to(&mut lent);
@@ -1237,7 +1242,7 @@ fn fenced_data_is_shared_from_a_shared_borrow_and_never_written_again() {
         assert_eq!(buffer.data(), b"again");
     }
     // Pool slots and loans are not fenced, whatever the floor says.
-    let mut pooled = StreamBuffer::with_read_size(R).with_pool(pool(1));
+    let mut pooled = StreamBuffer::with_read_size(R).with_provider(pool(1));
     read(&mut pooled, &[b'p'; R]);
     assert_eq!(pooled.fence_floor(), SHARE_FLOOR);
     assert!(!pooled.fence(0..R));
