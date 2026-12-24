@@ -1,0 +1,165 @@
+lock held 09:55:09
+warning: unexpected `cfg` condition value: `base`
+  --> src/main.rs:13:33
+   |
+13 |     #[cfg(any(feature = "main", feature = "base"))]
+   |                                 ^^^^^^^^^^^^^^^^
+   |
+   = note: expected values for `feature` are: `default` and `main`
+   = help: consider adding `base` as a feature in `Cargo.toml`
+   = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+   = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unexpected `cfg` condition value: `base`
+  --> src/main.rs:15:37
+   |
+15 |     #[cfg(not(any(feature = "main", feature = "base")))]
+   |                                     ^^^^^^^^^^^^^^^^
+   |
+   = note: expected values for `feature` are: `default` and `main`
+   = help: consider adding `base` as a feature in `Cargo.toml`
+   = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `base`
+  --> src/main.rs:13:33
+   |
+13 |     #[cfg(any(feature = "main", feature = "base"))]
+   |                                 ^^^^^^^^^^^^^^^^
+   |
+   = note: expected values for `feature` are: `default` and `main`
+   = help: consider adding `base` as a feature in `Cargo.toml`
+   = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+   = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unexpected `cfg` condition value: `base`
+  --> src/main.rs:15:37
+   |
+15 |     #[cfg(not(any(feature = "main", feature = "base")))]
+   |                                     ^^^^^^^^^^^^^^^^
+   |
+   = note: expected values for `feature` are: `default` and `main`
+   = help: consider adding `base` as a feature in `Cargo.toml`
+   = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unused import: `crate::pool::SlotPool as HeapBufferPool`
+ --> ~/Developer/claude-bench/provider-forms/bb-concrete/src/buffer_list.rs:5:5
+  |
+5 | use crate::pool::SlotPool as HeapBufferPool;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::pool::SlotPool as HeapBufferPool`
+ --> ~/Developer/claude-bench/provider-forms/bb-concrete/src/buffer_list.rs:5:5
+  |
+5 | use crate::pool::SlotPool as HeapBufferPool;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `HeapBufferPool`
+  --> src/main.rs:49:36
+   |
+49 | use base_scheduler::{Cancellation, HeapBufferPool, OperationResult};
+   |                                    ^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::pool::SlotPool as HeapBufferPool`
+ --> ~/Developer/claude-bench/provider-forms/bb-concrete/src/buffer_list.rs:5:5
+  |
+5 | use crate::pool::SlotPool as HeapBufferPool;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::pool::SlotPool as HeapBufferPool`
+ --> ~/Developer/claude-bench/provider-forms/bb-concrete/src/buffer_list.rs:5:5
+  |
+5 | use crate::pool::SlotPool as HeapBufferPool;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `HeapBufferPool`
+  --> src/main.rs:49:36
+   |
+49 | use base_scheduler::{Cancellation, HeapBufferPool, OperationResult};
+   |                                    ^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::pool::SlotPool as HeapBufferPool`
+ --> ~/Developer/claude-bench/provider-forms/bb-inline/src/buffer_list.rs:5:5
+  |
+5 | use crate::pool::SlotPool as HeapBufferPool;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::pool::SlotPool as HeapBufferPool`
+ --> ~/Developer/claude-bench/provider-forms/bb-inline/src/buffer_list.rs:5:5
+  |
+5 | use crate::pool::SlotPool as HeapBufferPool;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `HeapBufferPool`
+  --> src/main.rs:49:36
+   |
+49 | use base_scheduler::{Cancellation, HeapBufferPool, OperationResult};
+   |                                    ^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::pool::SlotPool as HeapBufferPool`
+ --> ~/Developer/claude-bench/provider-forms/bb-inline/src/buffer_list.rs:5:5
+  |
+5 | use crate::pool::SlotPool as HeapBufferPool;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::pool::SlotPool as HeapBufferPool`
+ --> ~/Developer/claude-bench/provider-forms/bb-inline/src/buffer_list.rs:5:5
+  |
+5 | use crate::pool::SlotPool as HeapBufferPool;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `HeapBufferPool`
+  --> src/main.rs:49:36
+   |
+49 | use base_scheduler::{Cancellation, HeapBufferPool, OperationResult};
+   |                                    ^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `HeapBufferPool`
+  --> src/main.rs:49:36
+   |
+49 | use base_scheduler::{Cancellation, HeapBufferPool, OperationResult};
+   |                                    ^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `HeapBufferPool`
+  --> src/main.rs:49:36
+   |
+49 | use base_scheduler::{Cancellation, HeapBufferPool, OperationResult};
+   |                                    ^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+built 09:56:13
+falcon: inactive jellyfin: inactive
+ 09:56:44 up 51 days, 20 min,  7 users,  load average: 1.81, 0.98, 0.54
+run 1 09:58:24
+run 2 10:00:03
+run 3 10:01:43
+run 4 10:03:23
+run 5 10:05:02
+all done 10:06:20
+falcon: active jellyfin: active

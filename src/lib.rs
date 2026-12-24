@@ -36,7 +36,7 @@
 //! The crate is `no_std` with `alloc`. Its `std` feature, on by default, adds
 //! what only `std` has: the prepared I/O vectors of
 //! [`IoBufSequence::io_slices`], [`IoBufSequenceMut::io_slices_mut`] and
-//! [`BufferList::fill_io_slices`], the conversion of [`PoolOptionsError`]
+//! [`BufferList::fill_io_slices`], the conversion of [`BufferPoolOptionsError`]
 //! into `std::io::Error`, and `std`'s waking of waiting acquirers.
 
 #![no_std]
@@ -64,7 +64,7 @@ mod stream_buffer;
 
 pub use buffer_lease::BufferLease;
 pub use buffer_list::{BufferList, BufferListIter};
-pub use buffer_pool_options::{BufferPoolOptions, PoolOptionsError};
+pub use buffer_pool_options::{BufferPoolOptions, BufferPoolOptionsError};
 pub use buffer_slice::BufferSlice;
 pub use io_buf::IoBuf;
 pub use io_buf_mut::IoBufMut;

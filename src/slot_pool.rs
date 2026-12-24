@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{BufferLease, BufferPoolOptions, PoolOptionsError};
+use crate::{BufferLease, BufferPoolOptions, BufferPoolOptionsError};
 use alloc::{boxed::Box, sync::Arc, vec};
 use core::{
     cell::UnsafeCell,
@@ -63,14 +63,14 @@ unsafe impl Sync for Slab {}
 
 impl SlotPool {
     /// Reserve `buffer_count` slots of `buffer_size` bytes each, with an alignment of 1. This is [`with_options`](Self::with_options) applied to [`BufferPoolOptions::new`].
-    pub fn new(buffer_count: usize, buffer_size: usize) -> Result<Self, PoolOptionsError> {
+    pub fn new(buffer_count: usize, buffer_size: usize) -> Result<Self, BufferPoolOptionsError> {
         Self::with_options(BufferPoolOptions::new(buffer_count, buffer_size))
     }
 
     /// Reserve one contiguous initialized allocation. Slot starts satisfy the requested alignment; padding is outside the usable payload budget.
     ///
-    /// Returns [`PoolOptionsError`] if `buffer_count` or `buffer_size` is zero, the alignment is not a power of two, or the total allocation is not representable.
-    pub fn with_options(options: BufferPoolOptions) -> Result<Self, PoolOptionsError> {
+    /// Returns [`BufferPoolOptionsError`] if `buffer_count` or `buffer_size` is zero, the alignment is not a power of two, or the total allocation is not representable.
+    pub fn with_options(options: BufferPoolOptions) -> Result<Self, BufferPoolOptionsError> {
         options.validate()?;
         let BufferPoolOptions {
             buffer_count,

@@ -4,7 +4,7 @@
 //! The slot pool: leases, shared leases and their views, returns across
 //! threads, waiting, and the options a pool is built with.
 
-use base_buffer::{BufferPoolOptions, IoBuf, PoolOptionsError, SlotPool};
+use base_buffer::{BufferPoolOptions, BufferPoolOptionsError, IoBuf, SlotPool};
 use futures_lite::future::{block_on, poll_once};
 use std::pin::pin;
 
@@ -196,19 +196,19 @@ fn invalid_alignment_and_unrepresentable_padded_capacity_are_rejected() {
             buffer_size,
             alignment,
         };
-        assert_eq!(options.validate(), Err(PoolOptionsError));
+        assert_eq!(options.validate(), Err(BufferPoolOptionsError));
         assert!(matches!(
             SlotPool::with_options(options),
-            Err(PoolOptionsError)
+            Err(BufferPoolOptionsError)
         ));
         assert!(
-            PoolOptionsError
+            BufferPoolOptionsError
                 .to_string()
                 .contains("power-of-two alignment")
         );
         #[cfg(feature = "std")]
         assert_eq!(
-            std::io::Error::from(PoolOptionsError).kind(),
+            std::io::Error::from(BufferPoolOptionsError).kind(),
             std::io::ErrorKind::InvalidInput
         );
     }

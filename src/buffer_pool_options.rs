@@ -25,7 +25,7 @@ impl BufferPoolOptions {
     }
 
     /// Check that a pool can be built with these options: a nonzero count and size, a power-of-two alignment, and a padded total allocation of at most `isize::MAX` bytes.
-    pub fn validate(self) -> Result<(), PoolOptionsError> {
+    pub fn validate(self) -> Result<(), BufferPoolOptionsError> {
         if self.buffer_count == 0
             || self.buffer_size == 0
             || !self.alignment.is_power_of_two()
@@ -35,7 +35,7 @@ impl BufferPoolOptions {
                 .and_then(|size| size.checked_mul(self.buffer_count))
                 .is_none_or(|size| size > isize::MAX as usize)
         {
-            return Err(PoolOptionsError);
+            return Err(BufferPoolOptionsError);
         }
         Ok(())
     }
@@ -43,9 +43,9 @@ impl BufferPoolOptions {
 
 /// [`BufferPoolOptions`] a pool cannot be built with: a zero count or size, an alignment that is not a power of two, or a total allocation that is not representable. With the `std` feature it converts into an [`std::io::Error`] of kind `InvalidInput`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PoolOptionsError;
+pub struct BufferPoolOptionsError;
 
-impl fmt::Display for PoolOptionsError {
+impl fmt::Display for BufferPoolOptionsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(
             "nonzero capacity and size, power-of-two alignment, and a representable allocation are required",
@@ -53,11 +53,11 @@ impl fmt::Display for PoolOptionsError {
     }
 }
 
-impl core::error::Error for PoolOptionsError {}
+impl core::error::Error for BufferPoolOptionsError {}
 
 #[cfg(feature = "std")]
-impl From<PoolOptionsError> for std::io::Error {
-    fn from(error: PoolOptionsError) -> Self {
+impl From<BufferPoolOptionsError> for std::io::Error {
+    fn from(error: BufferPoolOptionsError) -> Self {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
     }
 }
