@@ -45,6 +45,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo test --locked --workspace --all-features --exclude base-buffer-bake
 
+  # The crate is no_std with alloc: without its default features it builds for
+  # a bare target, which has no standard library to fall back on, and its
+  # tests pass without them.
+  no-std:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: x86_64-unknown-none
+          components: clippy
+      - run: cargo build --locked -p base-buffer --no-default-features --target x86_64-unknown-none
+      - run: cargo clippy --locked -p base-buffer --no-default-features --target x86_64-unknown-none -- -D warnings
+      - run: cargo test --locked -p base-buffer --no-default-features
+
   # Stream buffers, shared bytes and loans share heap blocks and pool slots
   # through unsafe ownership code; Miri checks it under both aliasing models,
   # as two parallel jobs, on a pinned nightly so that a Miri change cannot fail
@@ -96,7 +112,7 @@ jobs:
 
   test-result:
     if: always()
-    needs: [test, msrv, miri, license]
+    needs: [test, msrv, no-std, miri, license]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

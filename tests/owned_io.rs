@@ -41,6 +41,7 @@ fn owned_ranges_preserve_storage_and_validate_boundaries() {
 }
 
 fn read<S: IoBufSequence>(sequence: &S) -> Vec<u8> {
+    #[cfg(feature = "std")]
     assert!(sequence.io_slices().is_none());
     (0..sequence.buffer_count())
         .flat_map(|index| sequence.buffer(index).to_vec())
@@ -48,6 +49,7 @@ fn read<S: IoBufSequence>(sequence: &S) -> Vec<u8> {
 }
 
 fn write<S: IoBufSequenceMut>(mut sequence: S) -> S {
+    #[cfg(feature = "std")]
     assert!(sequence.io_slices_mut().is_none());
     for index in 0..sequence.buffer_count() {
         sequence.buffer_mut(index).fill(index as u8 + 1);

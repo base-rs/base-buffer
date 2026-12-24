@@ -3,10 +3,9 @@
 
 use base_buffer::{BufferList, SharedBuffer, StreamBuffer};
 use base_buffer::{IoBufSequence, SlotPool};
-use std::{
-    io::IoSlice,
-    panic::{AssertUnwindSafe, catch_unwind},
-};
+#[cfg(feature = "std")]
+use std::io::IoSlice;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 fn list(pieces: &[&'static [u8]]) -> BufferList {
     pieces
@@ -70,14 +69,18 @@ fn clearing_a_long_list_keeps_it_usable() {
 #[test]
 fn slices_and_sequences_describe_the_segments() {
     let list = list(&[b"ab", b"cde"]);
-    let mut slices = [IoSlice::new(&[]); 1];
-    assert_eq!(list.fill_io_slices(&mut slices), 1);
-    assert_eq!(&*slices[0], b"ab");
-    let mut slices = [IoSlice::new(&[]); 4];
-    assert_eq!(list.fill_io_slices(&mut slices), 2);
-    assert_eq!(&*slices[1], b"cde");
+    #[cfg(feature = "std")]
+    {
+        let mut slices = [IoSlice::new(&[]); 1];
+        assert_eq!(list.fill_io_slices(&mut slices), 1);
+        assert_eq!(&*slices[0], b"ab");
+        let mut slices = [IoSlice::new(&[]); 4];
+        assert_eq!(list.fill_io_slices(&mut slices), 2);
+        assert_eq!(&*slices[1], b"cde");
+    }
     assert_eq!(list.buffer_count(), 2);
     assert_eq!((list.buffer(0), list.buffer(1)), (&b"ab"[..], &b"cde"[..]));
+    #[cfg(feature = "std")]
     assert!(IoBufSequence::io_slices(&list).is_none());
 }
 
@@ -233,9 +236,12 @@ fn own_data_stays_where_it_is_written_among_shared_segments() {
         expected.iter().rev().cloned().collect::<Vec<_>>()
     );
     assert_eq!(list.buffer(2), b"between");
-    let mut slices = [IoSlice::new(&[]); 8];
-    assert_eq!(list.fill_io_slices(&mut slices), 5);
-    assert_eq!(&*slices[4], b"tail");
+    #[cfg(feature = "std")]
+    {
+        let mut slices = [IoSlice::new(&[]); 8];
+        assert_eq!(list.fill_io_slices(&mut slices), 5);
+        assert_eq!(&*slices[4], b"tail");
+    }
     assert_eq!(
         format!("{list:?}"),
         format!("{:?}", list.iter().collect::<Vec<_>>())
