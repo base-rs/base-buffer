@@ -650,6 +650,10 @@ Decided by the user on 2026-12-26, on step 2's [diagnostic round](results/step2-
 
 Decided by the user on 2026-12-26, on the same round. Fan-out's 1 KiB sends to 16 and 256 recipients, which the follow-up timed 1.7 to 3.5% slower on the branch in the aligned build, counted 2 fewer instructions a send and −1.1 to +1.9 cycles against main's 153 to 214: −0.7 to +0.9%. 4 KiB aliasing rose in some (`assembled/1024/16` 20.4 to 26.0, `shared/1024/256` 16.4 to 24.9 a send) without moving the cycles. It is accepted as not reproduced, with these counters.
 
+### Open: step 2's `adopted` fan-out in the default build
+
+Recorded by the user's decision on 2026-12-26 as an open miss, not accepted, to revisit with higher-level, real-world workloads; step 2 released with it open. In the [diagnostic round](results/step2-diagnostics-20261226/readme.md), fan-out's `adopted` sends of 16 KiB and 1 MiB to 16 and 256 recipients took 4.2 to 5.3 cycles a send more on the branch than main's 124.6 to 129.9, +3.3 to +4.2%, while counting 2 instructions a send fewer. The difference is in stores draining: store-buffer-full stalls rose from 2.3 to 5.0 a send to 6.3 to 16.0, and memory-bound stall cycles by 3.6 to 5.8, while L1 and L2 misses, 4 KiB aliasing, store-forward blocks and machine clears stayed as main's. `shared` and `assembled` at the same sizes showed the same rise in store-buffer stalls with cycles within −0.5 to +1.8 a send. Whether the branch performs more stores or the same stores land worse was not measured.
+
 ### No inline bytes in segment types
 
 Segments are `IoBuf` and must keep their bytes where they are when the handle moves. A type holding small bytes inline, if ever wanted, is separate and copied into stable storage before owned I/O.
