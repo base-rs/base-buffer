@@ -780,8 +780,9 @@ impl StreamBuffer {
         true
     }
 
-    // Drop the storage, keeping no data.
-    #[inline]
+    // Drop the storage, keeping no data. Left to the compiler to inline:
+    // forced inline, it added 1 to 4 instructions to each WebSocket fan-out
+    // send (design/results/step2-inlines-20261225).
     fn release(&mut self) {
         self.storage = Storage::None;
         self.base = BytePointer::DANGLING;
