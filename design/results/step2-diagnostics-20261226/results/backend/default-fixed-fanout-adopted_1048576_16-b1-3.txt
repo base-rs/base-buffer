@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:47:06 2026
+
+4089313194,,cycles:u,1012272204,100.00,,
+8741207014,,instructions:u,1012272204,100.00,,
+57043629,,ld_blocks_partial.address_alias:u,1012272204,100.00,,
+57068,,l1d.replacement:u,1012272204,100.00,,
+22879,,mem_load_retired.l1_miss:u,1012272204,100.00,,

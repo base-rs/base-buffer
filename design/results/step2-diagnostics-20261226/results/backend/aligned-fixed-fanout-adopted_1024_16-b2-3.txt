@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:49:01 2026
+
+3958744892,,cycles:u,1004726691,100.00,,
+9360564232,,instructions:u,1004726691,100.00,,
+1529886506,,resource_stalls.any:u,1004726691,100.00,,
+1516261282,,resource_stalls.sb:u,1004726691,100.00,,
+502552388,,cycle_activity.stalls_total:u,1004726691,100.00,,

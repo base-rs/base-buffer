@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:47:08 2026
+
+4082007553,,cycles:u,1012251686,100.00,,
+8784307186,,instructions:u,1012251686,100.00,,
+598734480,,cycle_activity.stalls_mem_any:u,1012251686,100.00,,
+216232,,cycle_activity.stalls_l1d_miss:u,1012251686,100.00,,
+90913864,,ld_blocks.store_forward:u,1012251686,100.00,,

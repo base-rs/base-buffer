@@ -1,0 +1,12 @@
+{"build":"prefix","label":"session binary-kept/16","case":"binary-kept","size":16,"messages":32029242,"ns_per_message":32.33,"gib_per_second":0.461,"allocations_per_message":1.0000}
+{"build":"fixed","label":"session binary-kept/16","case":"binary-kept","size":16,"messages":32029242,"ns_per_message":32.69,"gib_per_second":0.456,"allocations_per_message":1.0000}
+{"build":"main","label":"session binary-kept/16","case":"binary-kept","size":16,"messages":32029242,"ns_per_message":31.98,"gib_per_second":0.466,"allocations_per_message":1.0000}
+{"build":"prefix","label":"session binary-kept/125","case":"binary-kept","size":125,"messages":21771985,"ns_per_message":46.43,"gib_per_second":2.507,"allocations_per_message":1.0000}
+{"build":"fixed","label":"session binary-kept/125","case":"binary-kept","size":125,"messages":21259703,"ns_per_message":47.17,"gib_per_second":2.468,"allocations_per_message":1.0000}
+{"build":"main","label":"session binary-kept/125","case":"binary-kept","size":125,"messages":21515844,"ns_per_message":46.84,"gib_per_second":2.485,"allocations_per_message":1.0000}
+{"build":"prefix","label":"session text-kept/16","case":"text-kept","size":16,"messages":30504040,"ns_per_message":34.31,"gib_per_second":0.434,"allocations_per_message":1.0000}
+{"build":"fixed","label":"session text-kept/16","case":"text-kept","size":16,"messages":30504040,"ns_per_message":34.10,"gib_per_second":0.437,"allocations_per_message":1.0000}
+{"build":"main","label":"session text-kept/16","case":"text-kept","size":16,"messages":30504040,"ns_per_message":34.29,"gib_per_second":0.435,"allocations_per_message":1.0000}
+{"build":"prefix","label":"session text-kept/125","case":"text-kept","size":125,"messages":18698293,"ns_per_message":53.48,"gib_per_second":2.177,"allocations_per_message":1.0000}
+{"build":"fixed","label":"session text-kept/125","case":"text-kept","size":125,"messages":18954434,"ns_per_message":53.36,"gib_per_second":2.182,"allocations_per_message":1.0000}
+{"build":"main","label":"session text-kept/125","case":"text-kept","size":125,"messages":19466716,"ns_per_message":51.58,"gib_per_second":2.257,"allocations_per_message":1.0000}

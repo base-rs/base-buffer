@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:45:22 2026
+
+3986250349,,cycles:u,996647191,100.00,,
+8687801615,,instructions:u,996647191,100.00,,
+468857384,,cycle_activity.stalls_mem_any:u,996647191,100.00,,
+4314826,,cycle_activity.stalls_l1d_miss:u,996647191,100.00,,
+122229827,,ld_blocks.store_forward:u,996647191,100.00,,

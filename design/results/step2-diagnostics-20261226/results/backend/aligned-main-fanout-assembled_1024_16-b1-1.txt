@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:42:57 2026
+
+4049934921,,cycles:u,1002515338,100.00,,
+9722486722,,instructions:u,1002515338,100.00,,
+548457867,,ld_blocks_partial.address_alias:u,1002515338,100.00,,
+469598071,,l1d.replacement:u,1002515338,100.00,,
+5966777,,mem_load_retired.l1_miss:u,1002515338,100.00,,

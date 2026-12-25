@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:45:11 2026
+
+4001390094,,cycles:u,1001177943,100.00,,
+8781651942,,instructions:u,1001177943,100.00,,
+43628,,machine_clears.count:u,1001177943,100.00,,
+8915822940,,uops_issued.any:u,1001177943,100.00,,
+114212,,cycle_activity.stalls_l2_miss:u,1001177943,100.00,,
