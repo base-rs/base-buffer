@@ -1,0 +1,4 @@
+{"case":"acquire","iterations":20000000,"ns_per_op":38.640}
+{"case":"read","iterations":100000000,"ns_per_op":4.074}
+{"case":"take_front","iterations":20000000,"ns_per_op":38.959}
+{"case":"fence","iterations":100000000,"ns_per_op":19.225}

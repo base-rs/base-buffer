@@ -8,15 +8,15 @@
 //! reaches only the range it was given, so a stream buffer writing after the
 //! ranges it shared never aliases a reader.
 
-#[cfg(not(test))]
-use std::process::abort;
-use std::{
+use alloc::{
+    alloc::{Layout, dealloc, realloc},
+    boxed::Box,
+};
+use core::{
     mem::MaybeUninit,
     ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering},
 };
-#[cfg(test)]
-use tests::abort;
 
 /// The address of bytes that a holder beside it keeps alive.
 #[derive(Clone, Copy)]
@@ -46,9 +46,9 @@ impl BytePointer {
     }
 }
 
-// The most holders a block has at once: sharing past it aborts, as `Arc`
-// does, long before the count could wrap. Unit tests reach it through real
-// clones.
+// The most holders a block has at once: sharing past it panics, having
+// undone its count, long before the count could wrap. Unit tests reach it
+// through real clones.
 #[cfg(not(test))]
 const COUNT_LIMIT: u32 = i32::MAX as u32;
 #[cfg(test)]
@@ -66,23 +66,40 @@ struct Header {
 
 pub(crate) const HEADER: usize = size_of::<Header>();
 
-// Blocks are allocated as vectors of header-sized units, so that the standard
-// allocator's growth, shrinking and failure handling apply: the last unit is
-// the header, and the ones before it are the bytes.
-type Unit = MaybeUninit<Header>;
+// Blocks are allocated as arrays of header-sized units, with the layout of
+// exactly as many as were asked for, so that freeing and reallocating a block
+// use the layout it was allocated with: the last unit is the header, and the
+// ones before it are the bytes.
+const UNIT: usize = HEADER;
 
-// The units holding a header and at least `capacity` bytes.
+// The units holding a header and at least `capacity` bytes, if their bytes'
+// units fit in the header and the whole in an allocation.
 #[inline]
-fn units_for(capacity: usize) -> usize {
-    Some(capacity.div_ceil(HEADER))
+fn units_for(capacity: usize) -> Option<usize> {
+    Some(capacity.div_ceil(UNIT))
         .filter(|&units| units <= u32::MAX as usize)
         .and_then(|units| units.checked_add(1))
-        .expect("block size overflow")
+        .filter(|&units| units <= isize::MAX as usize / UNIT)
 }
+
+// The layout of an allocation of `units` units.
+//
+// SAFETY: `units` must be at most `isize::MAX / UNIT`, as `units_for` keeps it.
+#[inline]
+unsafe fn layout(units: usize) -> Layout {
+    // SAFETY: the size is at most `isize::MAX`, and the header's alignment a
+    // power of two.
+    unsafe { Layout::from_size_align_unchecked(units * UNIT, align_of::<Header>()) }
+}
+
+/// Resizing a block failed, leaving it as it was: the size asked for cannot
+/// be represented, or the allocator refused it.
+#[derive(Debug)]
+pub(crate) struct ResizeError;
 
 /// One counted handle to a heap block: its bytes, then a count of its
 /// holders, in one allocation, so that the bytes start where the allocation
-/// does, aligned as a vector's are. The bytes start uninitialized; a stream
+/// does, aligned to the header's eight bytes. The bytes start uninitialized; a stream
 /// buffer initializes them before anyone reads them.
 pub(crate) struct Block {
     header: NonNull<Header>,
@@ -104,63 +121,59 @@ impl Block {
 
     /// A new block of at least `capacity` bytes, rounded up to whole units,
     /// with one holder.
+    ///
+    /// # Panics
+    ///
+    /// When the size cannot be represented; when it cannot be allocated, the
+    /// allocation error handler is called, as for a vector.
     #[inline]
     pub(crate) fn allocate(capacity: usize) -> Self {
-        let units = Vec::<Unit>::with_capacity(units_for(capacity));
-        // SAFETY: the vector's allocation holds at least the header's unit,
-        // and is taken over by the block.
-        unsafe { Self::take(units, 1) }
+        let units = units_for(capacity).expect("block size overflow");
+        // A boxed slice of `units` units has the layout of exactly that many,
+        // which the block frees and reallocates it with.
+        let start = NonNull::from(Box::leak(Box::<[MaybeUninit<Header>]>::new_uninit_slice(
+            units,
+        )))
+        .cast::<u8>();
+        // SAFETY: the allocation is new, of `units` units.
+        Self {
+            header: unsafe { Self::header_in(start, units) },
+        }
     }
 
-    // Take over `units`' allocation, writing its header with `count`.
+    // Write the header of the allocation of `units` units at `start`, in
+    // its last unit, with one holder, and return it.
     //
-    // SAFETY: the allocation must not be in use elsewhere; the vector is
-    // forgotten here and freed by the block.
+    // SAFETY: the allocation must have the layout of `units` units, as
+    // `units_for` bounds them, and not be in use elsewhere; the block
+    // whose header this becomes frees it.
     #[inline]
-    unsafe fn take(units: Vec<Unit>, count: u32) -> Self {
-        let mut units = std::mem::ManuallyDrop::new(units);
-        let bytes = units.capacity() - 1;
-        // Unreachable: every block is sized by `units_for`, which keeps its
-        // bytes' units within `u32`, and a vector's capacity is what it was
-        // asked for.
-        //
-        // Abort rather than panic: were a capacity ever too large for the
-        // header, unwinding would not be safe, since in `resize` the
-        // allocation has already moved while the block still points at the
-        // old one, which its drop would free again.
-        //
-        // The abort is written as the argument of `unreachable!`, evaluated
-        // before the macro could panic, because the coverage gate excludes
-        // only `unreachable!` regions: a function of its own for the abort
-        // would be a region no test can reach. The lints allowed are the
-        // ones that form raises.
-        #[allow(unreachable_code, clippy::diverging_sub_expression)]
-        let Ok(after) = u32::try_from(bytes) else {
-            unreachable!("aborting: {:?}", std::process::abort())
+    unsafe fn header_in(start: NonNull<u8>, units: usize) -> NonNull<Header> {
+        // SAFETY: the last unit is the header's, aligned as the allocation.
+        // Stepped to in units, not bytes, so that the compiler sees the
+        // bytes' start, which `bytes` steps back to, as the allocation's:
+        // in bytes, a block copied into costs 4 instructions more
+        // (base-buffer's repository, design/results/step2-block-20261226).
+        let header = unsafe {
+            start
+                .cast::<MaybeUninit<Header>>()
+                .add(units - 1)
+                .cast::<Header>()
         };
-        // SAFETY: a vector with capacity has a non-null, aligned buffer, whose
-        // last unit is the header's.
-        let header =
-            unsafe { NonNull::new_unchecked(units.as_mut_ptr().add(bytes).cast::<Header>()) };
-        // SAFETY: the last unit is the header's.
+        // SAFETY: as above; `units_for` keeps the bytes' units within `u32`.
         unsafe {
             header.write(Header {
-                count: AtomicU32::new(count),
-                units: after,
+                count: AtomicU32::new(1),
+                units: (units - 1) as u32,
             });
         }
-        Self { header }
+        header
     }
 
-    // The allocation as the vector it was made from, with every unit an
-    // element, so that the vector keeps them when it reallocates; elements of
-    // `MaybeUninit` need no initialization and are not dropped.
-    //
-    // SAFETY: the caller must free or take over the allocation exactly once.
-    unsafe fn units(&self) -> Vec<Unit> {
-        let units = self.capacity() / HEADER + 1;
-        // SAFETY: the allocation was a vector of this many units.
-        unsafe { Vec::from_raw_parts(self.bytes().0.as_ptr().cast::<Unit>(), units, units) }
+    // The block's units, header included.
+    #[inline]
+    fn units(&self) -> usize {
+        self.header().units as usize + 1
     }
 
     #[inline]
@@ -191,10 +204,14 @@ impl Block {
     }
 
     /// Another handle to the same block.
+    ///
+    /// # Panics
+    ///
+    /// Past the count's limit, having undone the count.
     #[inline]
     pub(crate) fn share(&self) -> Self {
         if self.header().count.fetch_add(1, Ordering::Relaxed) >= COUNT_LIMIT {
-            abort();
+            too_many_holders(&self.header().count);
         }
         Self {
             header: self.header,
@@ -203,37 +220,31 @@ impl Block {
 
     /// Reallocate the block, unique, to at least `capacity` bytes, rounded up
     /// to whole units, keeping its first bytes; addresses into the old block
-    /// become invalid.
-    ///
-    /// # Panics
-    ///
-    /// When the size cannot be represented or allocated; the block is then
-    /// unchanged.
-    pub(crate) fn resize(&mut self, capacity: usize) {
+    /// become invalid. When the size cannot be represented or allocated, the
+    /// block is left as it was.
+    pub(crate) fn resize(&mut self, capacity: usize) -> Result<(), ResizeError> {
         debug_assert!(self.is_unique(), "resizing a shared block");
-        // Sized before the allocation is taken, so that a panic leaves the
-        // block as it was.
-        let wanted = units_for(capacity);
-        // SAFETY: unique, so the allocation is this handle's to move. The
-        // vector never frees it: it is taken over by the block again, or, when
-        // growing fails, left as it was, still the block's.
+        let wanted = units_for(capacity).ok_or(ResizeError)?;
+        // SAFETY: unique, so the allocation is this handle's to move; it has
+        // the layout of its units, and the new size, of units `units_for`
+        // bounds, is not zero. A failed reallocation leaves it as it was.
         unsafe {
-            let mut units = std::mem::ManuallyDrop::new(self.units());
-            if wanted > units.len() {
-                let more = wanted - units.len();
-                units
-                    .try_reserve_exact(more)
-                    .expect("block allocation failed");
-                units.set_len(wanted);
-            } else {
-                units.truncate(wanted);
-                units.shrink_to(wanted);
-            }
-            let block = Self::take(std::mem::ManuallyDrop::into_inner(units), 1);
-            self.header = block.header;
-            std::mem::forget(block);
+            let start = realloc(self.bytes().0.as_ptr(), layout(self.units()), wanted * UNIT);
+            let start = NonNull::new(start).ok_or(ResizeError)?;
+            self.header = Self::header_in(start, wanted);
         }
+        Ok(())
     }
+}
+
+// Undo an increment past the count's limit, then panic. The holders already
+// counted keep the count above one, so the decrement never frees the block;
+// increments racing this one each undo their own.
+#[cold]
+#[inline(never)]
+fn too_many_holders(count: &AtomicU32) -> ! {
+    count.fetch_sub(1, Ordering::Relaxed);
+    panic!("too many holders of one block");
 }
 
 impl Drop for Block {
@@ -250,8 +261,9 @@ impl Drop for Block {
         if header.count.load(Ordering::Acquire) == 1
             || header.count.fetch_sub(1, Ordering::AcqRel) == 1
         {
-            // SAFETY: the last handle frees the allocation, once.
-            drop(unsafe { self.units() });
+            // SAFETY: the last handle frees the allocation, once, with the
+            // layout of its units.
+            unsafe { dealloc(self.bytes().0.as_ptr(), layout(self.units())) };
         }
     }
 }

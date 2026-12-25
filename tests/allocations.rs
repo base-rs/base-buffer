@@ -9,7 +9,7 @@ use std::{
     cell::Cell,
 };
 
-use base_buffer::{BufferList, SharedBuffer};
+use base_buffer::{BufferList, SharedBuffer, SlotPool};
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -372,4 +372,23 @@ fn an_emptying_holding_half_the_room_does_not_need_it() {
         list.clear();
     }
     assert_eq!(live() - before, -16 * ENTRY);
+}
+
+// Taking a slot, writing it, sharing it, viewing and returning it allocate
+// nothing once the pool is built.
+#[test]
+fn steady_state_acquire_share_views_and_return_allocate_nothing() {
+    let pool = SlotPool::new(2, 64).unwrap();
+    let before = allocations();
+    for _ in 0..128 {
+        let mut lease = pool.try_acquire().unwrap();
+        lease.as_mut().fill(42);
+        lease.truncate(32);
+        let front = lease.split_to(8);
+        let shared = lease.freeze();
+        let first = shared.view(..16);
+        let second = shared.view(16..);
+        std::hint::black_box((front.as_ref(), first.as_ref(), second.as_ref()));
+    }
+    assert_eq!(allocations(), before);
 }

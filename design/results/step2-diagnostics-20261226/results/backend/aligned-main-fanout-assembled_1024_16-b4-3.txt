@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:48:26 2026
+
+4028169925,,cycles:u,997579629,100.00,,
+9698774527,,instructions:u,997579629,100.00,,
+43941,,machine_clears.count:u,997579629,100.00,,
+9181693505,,uops_issued.any:u,997579629,100.00,,
+153510,,cycle_activity.stalls_l2_miss:u,997579629,100.00,,

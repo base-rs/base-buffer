@@ -1,0 +1,8 @@
+# The kept sessions' block, 2026-12-26
+
+The WebSocket session's kept cases counted 4 to 5 instructions a message over main on step 2's branch. Counted locally (Zen 5, rustc 1.100.1) by the difference between a short and a long run (`count.sh`), main (base-buffer 0.3.0, base-scheduler `cfa7cf3`, base-http `ceba6e31`) against the branch at `111474c` (`base`) and variants of it (`build.sh`, `edit.py`), default and aligned builds; `show.py` prints a table of `counts.tsv` or `counts-e.tsv` against main.
+
+- Allocating blocks through a `Vec`, as main did, changed nothing.
+- Without `#[inline]` on `SharedLease::drop` (B), on `Slab::release_reader` (C), or on both and `Slab::release` (D), the kept sessions stayed 4 to 6 over main, and the frozen lease cycle rose by 13 to 55 instructions over the branch.
+- Callgrind (`callgrind/`, `binary-kept/16`, default build, 1,525,202 messages in both builds) put all four in the benchmark's `Store::keep`, 108 instructions a call on main and 112 on the branch, into which `SharedBuffer::copy_from_slice` and `Block::allocate` inline: `main-keep.s` and `base-keep.s` are its instructions with their counts a message. The branch formed the header's address from the allocation's start in bytes, and `bytes` stepped back from it, an `add` and a `sub` with three moves, where main used the start it had.
+- Stepping to the header in units (E, `counts-e.tsv`) brings the kept sessions to main's count, +0.01 to +0.06 a message at 16 and 125 B and −0.49 and −1.49 at 1 KiB; fan-out and the lease cycles are unchanged, `with_provider`'s `fence` aligned counts 2 more than the branch, still 23 under main, and `acquire` within one.

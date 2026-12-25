@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:42:30 2026
+
+4027243492,,cycles:u,1001421489,100.00,,
+8462003302,,instructions:u,1001421489,100.00,,
+1377154673,,resource_stalls.any:u,1001421489,100.00,,
+191384720,,resource_stalls.sb:u,1001421489,100.00,,
+616433905,,cycle_activity.stalls_total:u,1001421489,100.00,,

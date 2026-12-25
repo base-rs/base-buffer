@@ -2,13 +2,13 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::block::{Block, BytePointer, HEADER};
-use base_scheduler::{BufferSlice, FrozenBuffer, IoBuf};
-use std::{
+use crate::{BufferSlice, IoBuf, SharedLease};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use core::{
     fmt,
     hash::{Hash, Hasher},
     ops::{Bound, Deref, RangeBounds},
     ptr::NonNull,
-    sync::Arc,
 };
 
 /// A window of bytes shared without copying: a handle, cheap to clone, which
@@ -19,7 +19,7 @@ use std::{
 /// A `SharedBuffer` is built without copying its bytes from a static slice, a
 /// `Vec<u8>` or `Box<[u8]>`, which it keeps behind an `Arc`, an `Arc<[u8]>`,
 /// an `Arc<Vec<u8>>`, any owner of bytes behind an `Arc` with
-/// [`from_owner`](Self::from_owner), or a pool's [`FrozenBuffer`] or a
+/// [`from_owner`](Self::from_owner), or a pool's [`SharedLease`] or a
 /// [`BufferSlice`] of one, which it keeps without an allocation. A
 /// [`StreamBuffer`](crate::StreamBuffer) hands out the data it holds as
 /// `SharedBuffer` too, sharing its heap block or pool slot. The address and
@@ -54,7 +54,7 @@ enum Owner {
         // Held only to keep the slot alive; the bytes are read through the
         // address.
         #[allow(dead_code)]
-        frozen: FrozenBuffer,
+        frozen: SharedLease,
         capacity: usize,
     },
     // A vector given as data, all of which is the data, however it is cut
@@ -133,7 +133,7 @@ impl SharedBuffer {
     // A range of a pool slot that `frozen` keeps alive, of `capacity` bytes,
     // which no holder writes while it is shared.
     pub(crate) fn from_slot(
-        frozen: FrozenBuffer,
+        frozen: SharedLease,
         capacity: usize,
         address: NonNull<u8>,
         length: usize,
@@ -164,7 +164,7 @@ impl SharedBuffer {
         // SAFETY: the new block holds at least `bytes.len()` bytes, which
         // nothing else reaches.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), address.as_ptr(), bytes.len());
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), address.as_ptr(), bytes.len());
         }
         Self::from_block(block, address, bytes.len())
     }
@@ -201,7 +201,7 @@ impl SharedBuffer {
         // returned stay valid while it lives, since they were reached through
         // a shared reference to a `Sync` value that nothing can mutate
         // meanwhile.
-        unsafe { std::slice::from_raw_parts(self.address.0.as_ptr(), self.length) }
+        unsafe { core::slice::from_raw_parts(self.address.0.as_ptr(), self.length) }
     }
 
     /// Drop `n` bytes from the front, keeping the owner.
@@ -293,7 +293,7 @@ impl SharedBuffer {
         };
         // SAFETY: nothing else holds the owner, so nothing else reads or
         // writes this range until the borrow ends.
-        Some(unsafe { std::slice::from_raw_parts_mut(address.as_ptr(), self.length) })
+        Some(unsafe { core::slice::from_raw_parts_mut(address.as_ptr(), self.length) })
     }
 
     /// Copy the bytes into an owned buffer, or take the vector when nothing
@@ -329,8 +329,8 @@ fn pointer(bytes: &[u8]) -> BytePointer {
 // a pool slot's cells or a foreign owner's, is never reached, so a panic
 // leaves nothing observable broken. The automatic traits are lost only
 // through those owners' types.
-impl std::panic::UnwindSafe for SharedBuffer {}
-impl std::panic::RefUnwindSafe for SharedBuffer {}
+impl core::panic::UnwindSafe for SharedBuffer {}
+impl core::panic::RefUnwindSafe for SharedBuffer {}
 
 // SAFETY: every owner keeps the bytes at the address alive and unchanged while
 // any `SharedBuffer` holds it, and moving a `SharedBuffer` moves only the owner's
@@ -413,14 +413,15 @@ impl From<Arc<Vec<u8>>> for SharedBuffer {
     }
 }
 
-impl From<FrozenBuffer> for SharedBuffer {
-    /// Keep the frozen view, without an allocation. Its own range is taken as
-    /// the storage it keeps alive, since a frozen buffer does not tell the
+impl From<SharedLease> for SharedBuffer {
+    /// Keep the shared lease, without an allocation. Its own range is taken as
+    /// the storage it keeps alive, since a shared lease does not tell the
     /// size of the slot behind it: a view of a small part of a large slot
     /// keeps the whole slot alive, and retention is bounded only relative to
     /// the view, so [`BufferList::take_front`](crate::BufferList::take_front)
     /// shares any piece of at least half of it.
-    fn from(frozen: FrozenBuffer) -> Self {
+    #[inline]
+    fn from(frozen: SharedLease) -> Self {
         let (address, length) = (pointer(frozen.as_ref()), frozen.as_ref().len());
         Self {
             owner: Owner::Frozen {
@@ -433,12 +434,12 @@ impl From<FrozenBuffer> for SharedBuffer {
     }
 }
 
-impl From<BufferSlice<FrozenBuffer>> for SharedBuffer {
-    /// Keep the view's frozen buffer and its range, without an allocation.
-    /// The frozen buffer's whole range is taken as the storage it keeps
+impl From<BufferSlice<SharedLease>> for SharedBuffer {
+    /// Keep the view's shared lease and its range, without an allocation.
+    /// The shared lease's whole range is taken as the storage it keeps
     /// alive, though the slot behind it may be larger, as for a
-    /// [`FrozenBuffer`].
-    fn from(slice: BufferSlice<FrozenBuffer>) -> Self {
+    /// [`SharedLease`].
+    fn from(slice: BufferSlice<SharedLease>) -> Self {
         let (address, length) = (pointer(slice.as_ref()), slice.as_ref().len());
         let frozen = slice.into_inner();
         let capacity = frozen.as_ref().len();

@@ -1,0 +1,1 @@
+{"case":"shared","size":1048576,"recipients":256,"write":false,"via":"gathered","sent":29424896,"ns_per_send":33.99,"gib_per_second":28735.320,"allocations_per_send":0.0000,"slices_per_write":0.000,"most_slices":0,"spills_per_write":0.0000}

@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:47:16 2026
+
+4035972093,,cycles:u,1003749581,100.00,,
+8536474528,,instructions:u,1003749581,100.00,,
+602940620,,cycle_activity.stalls_mem_any:u,1003749581,100.00,,
+6755884,,cycle_activity.stalls_l1d_miss:u,1003749581,100.00,,
+89358674,,ld_blocks.store_forward:u,1003749581,100.00,,

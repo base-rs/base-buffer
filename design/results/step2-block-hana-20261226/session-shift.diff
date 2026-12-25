@@ -1,0 +1,14 @@
+--- /dev/fd/63	2026-12-25 19:23:53.308918139 +1300
++++ /tmp/opencode/step2/hana2/pkg/bh-main/benchmarks/websocket/src/session.rs	2026-12-25 19:23:53.301607553 +1300
+@@ -235,6 +235,11 @@
+     let mut session = Session::new(64 << 20, validate);
+     let mut floor = floor::Floor::new(64 << 20, validate).with_read_limit(read_limit());
+     let measure_floor = std::env::var("SESSION_DECODER").as_deref() == Ok("floor");
++    // With `SESSION_SHIFT=n`, n bytes are taken from the heap and kept
++    // before measuring, so that each round's buffers lie elsewhere in memory.
++    if let Ok(shift) = std::env::var("SESSION_SHIFT") {
++        std::mem::forget(vec![0u8; shift.parse().expect("a shift in bytes")]);
++    }
+     let (mut messages, mut bytes, mut elapsed) = (0u64, 0u64, Duration::ZERO);
+     let mut allocations = 0;
+     while elapsed < budget {

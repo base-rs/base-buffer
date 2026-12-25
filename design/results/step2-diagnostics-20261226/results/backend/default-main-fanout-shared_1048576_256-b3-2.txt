@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:45:06 2026
+
+4020228383,,cycles:u,1004522208,100.00,,
+8611462403,,instructions:u,1004522208,100.00,,
+503391476,,cycle_activity.stalls_mem_any:u,1004522208,100.00,,
+3703869,,cycle_activity.stalls_l1d_miss:u,1004522208,100.00,,
+89571149,,ld_blocks.store_forward:u,1004522208,100.00,,

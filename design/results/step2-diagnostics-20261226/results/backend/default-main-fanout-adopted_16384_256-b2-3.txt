@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:46:55 2026
+
+3996621862,,cycles:u,996870815,100.00,,
+8980779615,,instructions:u,996870815,100.00,,
+1201925042,,resource_stalls.any:u,996870815,100.00,,
+157249634,,resource_stalls.sb:u,996870815,100.00,,
+491966820,,cycle_activity.stalls_total:u,996870815,100.00,,

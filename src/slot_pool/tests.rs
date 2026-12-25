@@ -1,0 +1,303 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+use super::*;
+use futures_lite::future::{block_on, poll_once};
+use std::{
+    boxed::Box,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::pin,
+    sync::{Barrier, Mutex},
+    thread,
+    vec::Vec,
+};
+
+fn flags(pool: &SlotPool) -> Vec<bool> {
+    pool.0
+        .slab
+        .free
+        .iter()
+        .map(|word| word.load(Ordering::Relaxed) & WAITING != 0)
+        .collect()
+}
+
+#[test]
+fn sharing_past_the_reader_limit_panics_and_undoes_its_count() {
+    let pool = SlotPool::new(1, 8).unwrap();
+    let shared = pool.try_acquire().unwrap().freeze();
+    let readers: Vec<_> = (1..COUNT_LIMIT).map(|_| shared.clone()).collect();
+    assert!(catch_unwind(AssertUnwindSafe(|| shared.clone())).is_err());
+    assert_eq!(
+        pool.0.slab.slots[0].readers.load(Ordering::Relaxed),
+        COUNT_LIMIT
+    );
+    // Every holder counted returns the slot once, the refused one included.
+    drop(readers);
+    assert!(pool.try_acquire().is_none());
+    drop(shared);
+    assert!(pool.try_acquire().is_some());
+}
+
+#[test]
+fn closing_retires_idle_tokens_across_availability_words() {
+    for capacity in [1, WIDTH, WIDTH + 1, WIDTH * 2 + 3] {
+        let pool = SlotPool::new(capacity, 8).unwrap();
+        let slab = Arc::downgrade(&pool.0.slab);
+        assert_eq!(slab.strong_count(), capacity + 1);
+        drop(pool);
+        assert!(slab.upgrade().is_none());
+    }
+}
+
+#[test]
+fn slot_tokens_survive_pool_close_and_all_shared_leases() {
+    let pool = SlotPool::new(3, 8).unwrap();
+    let slab = Arc::downgrade(&pool.0.slab);
+    let first = pool.try_acquire().unwrap();
+    let shared = pool.try_acquire().unwrap().freeze();
+    let view = shared.view(2..6);
+    assert_eq!(slab.strong_count(), 4);
+    drop(pool);
+    assert_eq!(slab.strong_count(), 2);
+    assert_eq!(first.as_ref(), [0; 8]);
+    assert_eq!(view.as_ref(), [0; 4]);
+    drop(first);
+    drop(shared);
+    assert_eq!(slab.strong_count(), 1);
+    thread::spawn(move || drop(view)).join().unwrap();
+    assert!(slab.upgrade().is_none());
+}
+
+// A split lease and its views hold one slot claim together, through pool
+// closure, and the last of them retires it, whichever it is.
+#[test]
+fn split_leases_and_their_views_retire_one_claim_after_pool_close() {
+    for lease_last in [false, true] {
+        let pool = SlotPool::new(2, 8).unwrap();
+        let slab = Arc::downgrade(&pool.0.slab);
+        let mut lease = pool.try_acquire().unwrap();
+        let view = lease.split_to(3);
+        assert_eq!(pool.0.slab.slots[0].readers.load(Ordering::Relaxed), 2);
+        drop(pool);
+        assert_eq!(slab.strong_count(), 1);
+        if lease_last {
+            drop(view);
+            assert_eq!(slab.strong_count(), 1);
+            drop(lease);
+        } else {
+            drop(lease);
+            assert_eq!(slab.strong_count(), 1);
+            thread::spawn(move || drop(view)).join().unwrap();
+        }
+        assert!(slab.upgrade().is_none());
+    }
+}
+
+#[test]
+fn concurrent_returns_and_pool_close_reclaim_every_token() {
+    for _ in 0..if cfg!(miri) { 4 } else { 300 } {
+        let pool = SlotPool::new(8, 8).unwrap();
+        let slab = Arc::downgrade(&pool.0.slab);
+        let mutable = pool.try_acquire().unwrap();
+        let shared = pool.try_acquire().unwrap().freeze();
+        let view = shared.view(..4);
+        let barrier = Arc::new(Barrier::new(4));
+        thread::scope(|scope| {
+            for owner in [
+                Box::new(move || drop(mutable)) as Box<dyn FnOnce() + Send>,
+                Box::new(move || drop(shared)),
+                Box::new(move || drop(view)),
+            ] {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    owner();
+                });
+            }
+            barrier.wait();
+            drop(pool);
+        });
+        assert!(slab.upgrade().is_none());
+    }
+}
+
+#[test]
+fn abandoned_exhaustion_restores_the_fast_return_path() {
+    let pool = SlotPool::new(WIDTH + 1, 8).unwrap();
+    let leases: Vec<_> = (0..pool.capacity())
+        .map(|_| pool.try_acquire().unwrap())
+        .collect();
+    {
+        let mut first = pin!(pool.acquire());
+        assert!(block_on(poll_once(first.as_mut())).is_none());
+        let mut second = pin!(pool.acquire());
+        assert!(block_on(poll_once(second.as_mut())).is_none());
+        assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 2);
+        assert_eq!(flags(&pool), [true, true]);
+    }
+    assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
+    assert_eq!(flags(&pool), [false, false]);
+    let slab = Arc::downgrade(&pool.0.slab);
+    drop(leases);
+    assert_eq!(slab.strong_count(), pool.capacity() + 1);
+    drop(pool);
+    assert!(slab.upgrade().is_none());
+}
+
+#[test]
+fn a_free_slot_is_acquired_without_waiting() {
+    let pool = SlotPool::new(1, 8).unwrap();
+    let lease = block_on(pool.acquire());
+    assert_eq!(lease.as_ref(), [0; 8]);
+    assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
+    assert_eq!(flags(&pool), [false]);
+}
+
+#[test]
+fn a_return_wakes_a_waiter_with_its_slot() {
+    let pool = SlotPool::new(1, 8).unwrap();
+    let lease = pool.try_acquire().unwrap();
+    let mut waiting = pin!(pool.acquire());
+    assert!(block_on(poll_once(waiting.as_mut())).is_none());
+    drop(lease);
+    let lease = block_on(waiting);
+    assert_eq!(lease.as_ref(), [0; 8]);
+    assert_eq!(flags(&pool), [false]);
+}
+
+#[test]
+fn notification_can_synchronously_acquire_and_retain_a_returned_slot() {
+    use std::task::{Context, Wake, Waker};
+
+    struct AcquiringWaiter {
+        pool: SlotPool,
+        acquired: Mutex<Option<BufferLease>>,
+    }
+    impl Wake for AcquiringWaiter {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.acquired.lock().unwrap() = self.pool.try_acquire();
+        }
+    }
+
+    let pool = SlotPool::new(1, 8).unwrap();
+    let lease = pool.try_acquire().unwrap();
+    let callback = Arc::new(AcquiringWaiter {
+        pool: pool.clone(),
+        acquired: Mutex::new(None),
+    });
+    let waker = Waker::from(callback.clone());
+    let mut waiting = Box::pin(pool.acquire());
+    assert!(
+        waiting
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(lease);
+    assert!(pool.try_acquire().is_none());
+    let returned = callback.acquired.lock().unwrap().take().unwrap();
+    assert_eq!(returned.as_ref(), [0; 8]);
+    drop(waiting);
+    drop(returned);
+    assert!(pool.try_acquire().is_some());
+}
+
+// Waiters arriving and leaving at once, while slots are returned: the first
+// to arrive and the last to leave flag and unflag the words one at a time,
+// so no waiter is counted while the words are unflagged, and every waiter
+// is woken by a return it did not see. Returns match acquisitions, so a
+// lost wakeup would hang the test.
+#[test]
+fn waiters_arriving_and_leaving_together_keep_the_words_flagged() {
+    let (waiters, rounds) = if cfg!(miri) { (2, 3) } else { (3, 300) };
+    let pool = SlotPool::new(WIDTH + 1, 8).unwrap();
+    let held: Vec<_> = (0..pool.capacity())
+        .map(|_| pool.try_acquire().unwrap())
+        .collect();
+    let held = Mutex::new(held);
+    thread::scope(|scope| {
+        for _ in 0..waiters {
+            scope.spawn(|| {
+                for _ in 0..rounds {
+                    // Arrive and leave without a slot, then wait for one.
+                    let mut waiting = pin!(pool.acquire());
+                    let _ = block_on(poll_once(waiting.as_mut()));
+                    let lease = block_on(pool.acquire());
+                    held.lock().unwrap().push(lease);
+                }
+            });
+        }
+        let mut returned = 0;
+        while returned < waiters * rounds {
+            let lease = held.lock().unwrap().pop();
+            match lease {
+                Some(lease) => {
+                    drop(lease);
+                    returned += 1;
+                }
+                None => thread::yield_now(),
+            }
+        }
+    });
+    assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
+    assert_eq!(flags(&pool), [false, false]);
+}
+
+// A waiter arriving while another flags the words waits for it to finish,
+// then is counted with the words still flagged.
+#[test]
+fn a_waiter_arriving_during_a_transition_waits_for_it() {
+    let pool = SlotPool::new(1, 8).unwrap();
+    pool.0.change_waiters(true);
+    pool.0.waiters.store(CHANGING, Ordering::Release);
+    thread::scope(|scope| {
+        let arriving = scope.spawn(|| pool.0.change_waiters(true));
+        // This pool's own count, so no other test's waiters can end the wait.
+        while pool.0.spins.load(Ordering::Relaxed) == 0 {
+            thread::yield_now();
+        }
+        pool.0.waiters.store(1, Ordering::Release);
+        arriving.join().unwrap();
+    });
+    assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 2);
+    assert_eq!(flags(&pool), [true]);
+    pool.0.change_waiters(false);
+    pool.0.change_waiters(false);
+    assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
+    assert_eq!(flags(&pool), [false]);
+}
+
+// The count of waiters stays below `CHANGING`; a debug build checks it.
+#[test]
+#[cfg(debug_assertions)]
+fn counting_a_waiter_past_the_count_s_bits_fails_a_debug_assertion() {
+    let pool = SlotPool::new(1, 8).unwrap();
+    pool.0.waiters.store(CHANGING - 1, Ordering::Relaxed);
+    let result = catch_unwind(AssertUnwindSafe(|| pool.0.change_waiters(true)));
+    assert!(result.is_err());
+    assert_eq!(pool.0.waiters.load(Ordering::Relaxed), CHANGING - 1);
+    pool.0.waiters.store(0, Ordering::Relaxed);
+}
+
+// A waiter notified of a returned slot and then dropped, as a cancelled
+// acquisition is, passes the notification on: the next waiter takes the slot,
+// and once both are gone no word is flagged.
+#[test]
+fn a_notified_waiter_dropped_passes_the_slot_on() {
+    let pool = SlotPool::new(1, 8).unwrap();
+    let lease = pool.try_acquire().unwrap();
+    let mut first = Box::pin(pool.acquire());
+    let mut second = pin!(pool.acquire());
+    assert!(block_on(poll_once(first.as_mut())).is_none());
+    assert!(block_on(poll_once(second.as_mut())).is_none());
+    assert_eq!(flags(&pool), [true]);
+    drop(lease);
+    drop(first);
+    let lease = block_on(second);
+    assert_eq!(lease.as_ref(), [0; 8]);
+    assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
+    assert_eq!(flags(&pool), [false]);
+}

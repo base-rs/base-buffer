@@ -45,8 +45,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo test --locked --workspace --all-features --exclude base-buffer-bake
 
-  # Stream buffers, shared bytes and loans share heap blocks and pool slots
-  # through unsafe ownership code; Miri checks it under both aliasing models,
+  # The crate is no_std with alloc: without its default features it builds for
+  # a bare target, which has no standard library to fall back on, and its
+  # tests pass without them.
+  no-std:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: x86_64-unknown-none
+          components: clippy
+      - run: cargo build --locked -p base-buffer --no-default-features --target x86_64-unknown-none
+      - run: cargo clippy --locked -p base-buffer --no-default-features --target x86_64-unknown-none -- -D warnings
+      - run: cargo test --locked -p base-buffer --no-default-features
+      - name: Check API documentation without default features
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked -p base-buffer --no-default-features --no-deps
+
+  # Stream buffers, shared bytes, loans, and the pool's leases and shared
+  # leases share heap blocks and pool slots through unsafe ownership code; Miri checks it under both aliasing models,
   # as two parallel jobs, on a pinned nightly so that a Miri change cannot fail
   # unrelated pull requests. The model check runs seeds 1 to 3; more run
   # locally.
@@ -75,7 +95,9 @@ jobs:
           cargo miri test --locked -p base-buffer
           for seed in 2 3; do
             MIRI_SEED=$seed cargo miri test --locked -p base-buffer --lib -- random_operations
+            MIRI_SEED=$seed cargo miri test --locked -p base-buffer --test buffer_lease -- random_splits
           done
+          cargo miri test --locked -p base-buffer --no-default-features --lib -- slot_pool
 
   license:
     runs-on: ubuntu-latest
@@ -96,7 +118,7 @@ jobs:
 
   test-result:
     if: always()
-    needs: [test, msrv, miri, license]
+    needs: [test, msrv, no-std, miri, license]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

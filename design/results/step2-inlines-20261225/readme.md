@@ -1,0 +1,5 @@
+# Step 2's inlines and fan-out, 2026-12-25
+
+Instructions per unit, counted locally (Zen 5, rustc 1.100.1) by the difference between a short and a long run of each case in its own process (`count.sh`), for main (base-buffer 0.3.0, base-scheduler `cfa7cf3`, base-http `ceba6e31`), the branch as measured on hana (`base`), and the branch without one of step 2's five new `#[inline]`s on `StreamBuffer`, `share_front`, `reclaim`, `release`, `fence_slowly` or `share`, or without all five (`all`), each built by default and aligned (`build.sh`, `uninline.py`). `counts.tsv` holds build kind, family, case, variant and instructions per send, message, unit, lease cycle or operation.
+
+Without `#[inline]` on `release`, fan-out's sends count main's instructions or fewer in every case but `direct` aligned, 1 B to 16 KiB, at +1.00 to one recipient and +0.06 to 16; the branch counted +1 to +5 over main. The lease cycles are unchanged; `with_provider`'s acquire counts 3 to 4 more than the branch, 51 to 52 below main. The kept sessions' 4 to 5 instructions a message over main are unchanged by every variant.

@@ -1,0 +1,7 @@
+# started on Sat Dec 26 09:47:25 2026
+
+3996245541,,cycles:u,996374869,100.00,,
+8646012660,,instructions:u,996374869,100.00,,
+16347,,machine_clears.count:u,996374869,100.00,,
+8788083386,,uops_issued.any:u,996374869,100.00,,
+140586,,cycle_activity.stalls_l2_miss:u,996374869,100.00,,
