@@ -10,7 +10,7 @@ documentation = "https://docs.rs/base-buffer"
 readme = "readme.md"
 keywords = ["buffer", "bytes", "io", "zero-copy", "no-std"]
 categories = ["network-programming", "data-structures", "memory-management", "no-std"]
-include = ["src/**", "tests/**", "design/**", "Cargo.toml", "readme.md", "license.md", "releases.md"]
+include = ["/src/**", "/tests/**", "/design/buffer-model.md", "/design/buffers.md", "/Cargo.toml", "/readme.md", "/license.md", "/releases.md"]
 
 [features]
 default = ["std"]
