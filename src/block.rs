@@ -153,7 +153,7 @@ impl Block {
         // Stepped to in units, not bytes, so that the compiler sees the
         // bytes' start, which `bytes` steps back to, as the allocation's:
         // in bytes, a block copied into costs 4 instructions more
-        // (design/results/step2-block-20261226).
+        // (base-buffer's repository, design/results/step2-block-20261226).
         let header = unsafe {
             start
                 .cast::<MaybeUninit<Header>>()

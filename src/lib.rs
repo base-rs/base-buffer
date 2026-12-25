@@ -10,7 +10,7 @@
 //!   large and copied when small. Completion-based reads borrow its spare room
 //!   as a [`StreamBufferLoan`].
 //! - [`SharedBuffer`] is a window of bytes shared without copying, from a
-//!   stream buffer's storage, a pool's frozen views, vectors, `Arc`s or
+//!   stream buffer's storage, a pool's shared leases, vectors, `Arc`s or
 //!   static slices.
 //! - [`BufferList`] is an ordered list of segments a writer fills and a
 //!   vectored write sends in one transfer: shared buffers, and the writer's
@@ -45,7 +45,10 @@
 //! interrupt handler, since returning a slot may wake a waiter and run its
 //! waker: a handler records what completed and a polled task drops the
 //! leases. Without `std`, the spinlock and the waiters' transitions can make
-//! one task spin briefly while another holding them is preempted.
+//! one task spin while another holding them is preempted. The pool wakes
+//! waiters while holding their list, so a woken waker only schedules its
+//! task: within `wake`, it returns no slot of the same pool and polls none of
+//! its `acquire`s, either of which would take the list again and never return.
 
 #![no_std]
 #![warn(missing_docs)]
