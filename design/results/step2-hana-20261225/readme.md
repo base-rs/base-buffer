@@ -1,0 +1,5 @@
+# Step 2 on hana, 2026-12-25
+
+The bottom-crate branch (`branch`), and the branch without `#[inline]` on `Slab::release` (`release`), against main (base-buffer 0.3.0, base-scheduler `cfa7cf3`, base-http `ceba6e31`), on hana (Xeon E3-1240 v6), default and aligned (`-C llvm-args=-x86-branches-within-32B-boundaries`) builds, five alternating rounds, each case in its own process, falcon and jellyfin stopped. `run.sh` ran it; `run.log` is its log; `tables.py` reads `results/` into `tables.md`: main's median, and each build's median per-round time ratio to main, with its range, positive slower. `results/counts/` are instructions and cycles once per build for the lease cycles and `with_provider` paths.
+
+`fanout-counts/` are instructions per send for twelve fan-out cases, counted locally (Zen 5, rustc 1.100.1) from the same trees by the difference between a 0.2 s and a 0.8 s run; `shared/16/1` counted on hana gave main 300.0 and branch 304.0 per send. The session cases' instructions were counted before the round (`text-mixed/1024`: main 12144.9, step 2 12145.4 per message).

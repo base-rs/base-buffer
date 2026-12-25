@@ -1,0 +1,12 @@
+{"build":"main","label":"micro acquire","case":"acquire","iterations":20000000,"ns_per_op":39.641}
+{"build":"branch","label":"micro acquire","case":"acquire","iterations":20000000,"ns_per_op":34.219}
+{"build":"release","label":"micro acquire","case":"acquire","iterations":20000000,"ns_per_op":32.619}
+{"build":"main","label":"micro read","case":"read","iterations":100000000,"ns_per_op":5.226}
+{"build":"branch","label":"micro read","case":"read","iterations":100000000,"ns_per_op":5.227}
+{"build":"release","label":"micro read","case":"read","iterations":100000000,"ns_per_op":5.203}
+{"build":"main","label":"micro take_front","case":"take_front","iterations":20000000,"ns_per_op":36.900}
+{"build":"branch","label":"micro take_front","case":"take_front","iterations":20000000,"ns_per_op":34.973}
+{"build":"release","label":"micro take_front","case":"take_front","iterations":20000000,"ns_per_op":34.491}
+{"build":"main","label":"micro fence","case":"fence","iterations":100000000,"ns_per_op":18.834}
+{"build":"branch","label":"micro fence","case":"fence","iterations":100000000,"ns_per_op":7.407}
+{"build":"release","label":"micro fence","case":"fence","iterations":100000000,"ns_per_op":7.477}
