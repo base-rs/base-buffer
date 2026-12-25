@@ -97,6 +97,7 @@ jobs:
             MIRI_SEED=$seed cargo miri test --locked -p base-buffer --lib -- random_operations
             MIRI_SEED=$seed cargo miri test --locked -p base-buffer --test buffer_lease -- random_splits
           done
+          cargo miri test --locked -p base-buffer --no-default-features --lib -- slot_pool
 
   license:
     runs-on: ubuntu-latest

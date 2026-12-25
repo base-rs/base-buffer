@@ -26,6 +26,9 @@ pub(crate) struct Pool {
     // first of them to arrive or the last to leave flags or unflags every
     // availability word.
     waiters: AtomicUsize,
+    // How often a waiter has found another flagging or unflagging the words.
+    #[cfg(test)]
+    spins: AtomicUsize,
 }
 
 // Availability and lifetime transitions share one atomic word, so closure cannot miss a concurrent return and exhaustion cannot miss a wakeup.
@@ -112,6 +115,8 @@ impl SlotPool {
         Ok(Self(Arc::new(Pool {
             slab,
             waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            spins: AtomicUsize::new(0),
         })))
     }
 
@@ -259,7 +264,7 @@ impl Pool {
                 // Another waiter is flagging or unflagging the words.
                 Err(_) => {
                     #[cfg(test)]
-                    tests::SPUN.store(true, Ordering::Relaxed);
+                    self.spins.fetch_add(1, Ordering::Relaxed);
                     core::hint::spin_loop();
                 }
             }

@@ -7,13 +7,10 @@ use std::{
     boxed::Box,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::pin,
-    sync::{Barrier, Mutex, atomic::AtomicBool},
+    sync::{Barrier, Mutex},
     thread,
     vec::Vec,
 };
-
-// Set when a waiter has found another flagging or unflagging the words.
-pub(super) static SPUN: AtomicBool = AtomicBool::new(false);
 
 fn flags(pool: &SlotPool) -> Vec<bool> {
     pool.0
@@ -258,7 +255,8 @@ fn a_waiter_arriving_during_a_transition_waits_for_it() {
     pool.0.waiters.store(CHANGING, Ordering::Release);
     thread::scope(|scope| {
         let arriving = scope.spawn(|| pool.0.change_waiters(true));
-        while !SPUN.load(Ordering::Relaxed) {
+        // This pool's own count, so no other test's waiters can end the wait.
+        while pool.0.spins.load(Ordering::Relaxed) == 0 {
             thread::yield_now();
         }
         pool.0.waiters.store(1, Ordering::Release);
@@ -282,4 +280,24 @@ fn counting_a_waiter_past_the_count_s_bits_fails_a_debug_assertion() {
     assert!(result.is_err());
     assert_eq!(pool.0.waiters.load(Ordering::Relaxed), CHANGING - 1);
     pool.0.waiters.store(0, Ordering::Relaxed);
+}
+
+// A waiter notified of a returned slot and then dropped, as a cancelled
+// acquisition is, passes the notification on: the next waiter takes the slot,
+// and once both are gone no word is flagged.
+#[test]
+fn a_notified_waiter_dropped_passes_the_slot_on() {
+    let pool = SlotPool::new(1, 8).unwrap();
+    let lease = pool.try_acquire().unwrap();
+    let mut first = Box::pin(pool.acquire());
+    let mut second = pin!(pool.acquire());
+    assert!(block_on(poll_once(first.as_mut())).is_none());
+    assert!(block_on(poll_once(second.as_mut())).is_none());
+    assert_eq!(flags(&pool), [true]);
+    drop(lease);
+    drop(first);
+    let lease = block_on(second);
+    assert_eq!(lease.as_ref(), [0; 8]);
+    assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
+    assert_eq!(flags(&pool), [false]);
 }
