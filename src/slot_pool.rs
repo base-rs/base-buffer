@@ -14,6 +14,8 @@ use event_listener::Event;
 ///
 /// Clones share the same slots. A pool may be shared across connections and file pipelines; exhaustion waits, with [`acquire`](Self::acquire), instead of growing the pool, and retained views count against capacity. base-scheduler's `HeapBufferPool` wraps it to wait with cancellation.
 #[derive(Clone)]
+///
+/// Leases and shared leases are returned in task context, never in an interrupt handler, in every build: returning a slot may wake a waiter, which runs its waker, arbitrary executor code. A handler records what completed, such as the descriptors done, and a polled task drops the leases, as Linux's NAPI does. Without `std`, the list of waiters is `event-listener`'s spinlock and the waiters' transitions spin on `CHANGING`, so a holder preempted between tasks can make another spin briefly, over sections of a few instructions; with `std`, the list is behind a `Mutex`.
 pub struct SlotPool(pub(crate) Arc<Pool>);
 
 pub(crate) struct Slot {

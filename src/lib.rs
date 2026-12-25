@@ -37,7 +37,15 @@
 //! what only `std` has: the prepared I/O vectors of
 //! `IoBufSequence::io_slices`, `IoBufSequenceMut::io_slices_mut` and
 //! `BufferList::fill_io_slices`, the conversion of [`BufferPoolOptionsError`]
-//! into `std::io::Error`, and `std`'s waking of waiting acquirers.
+//! into `std::io::Error`, and a `std::sync::Mutex` guarding the pool's list of
+//! waiting acquirers, in place of the spinlock `event-listener` uses without
+//! `std`.
+//!
+//! In every build, pool leases are dropped in task context, never in an
+//! interrupt handler, since returning a slot may wake a waiter and run its
+//! waker: a handler records what completed and a polled task drops the
+//! leases. Without `std`, the spinlock and the waiters' transitions can make
+//! one task spin briefly while another holding them is preempted.
 
 #![no_std]
 #![warn(missing_docs)]

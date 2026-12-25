@@ -7,6 +7,8 @@ use core::{ops::Range, ptr::NonNull, sync::atomic::Ordering};
 /// An exclusive writable pool lease. Its initialized length can be shortened after a read, without copying or borrowing the receiver. Drop returns storage to the pool; an I/O backend must retain this owner until its access retires. A lease keeps its backing slab alive even after the pool is dropped.
 ///
 /// [`split_to`](Self::split_to) freezes the front of the lease's range as a view and leaves the lease with the rest, so a reader can hand out what it has read and keep writing after it in the same slot. After a split, the lease and its views hold the slot together, and it returns to the pool when the last of them is dropped; [`reclaim`](Self::reclaim) regains the whole slot once no view remains.
+///
+/// Drop a lease in task context, never in an interrupt handler, in every build: dropping the last holder of a slot may wake a waiter, which runs its waker, arbitrary executor code. A handler records what completed, and a polled task drops the leases. See [`SlotPool`](crate::SlotPool).
 pub struct BufferLease {
     slab: Option<NonNull<Slab>>,
     index: usize,
