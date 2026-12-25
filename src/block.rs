@@ -150,7 +150,16 @@ impl Block {
     #[inline]
     unsafe fn header_in(start: NonNull<u8>, units: usize) -> NonNull<Header> {
         // SAFETY: the last unit is the header's, aligned as the allocation.
-        let header = unsafe { start.add((units - 1) * UNIT).cast::<Header>() };
+        // Stepped to in units, not bytes, so that the compiler sees the
+        // bytes' start, which `bytes` steps back to, as the allocation's:
+        // in bytes, a block copied into costs 4 instructions more
+        // (design/results/step2-block-20261226).
+        let header = unsafe {
+            start
+                .cast::<MaybeUninit<Header>>()
+                .add(units - 1)
+                .cast::<Header>()
+        };
         // SAFETY: as above; `units_for` keeps the bytes' units within `u32`.
         unsafe {
             header.write(Header {
