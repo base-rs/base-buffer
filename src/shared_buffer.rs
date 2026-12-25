@@ -414,8 +414,8 @@ impl From<Arc<Vec<u8>>> for SharedBuffer {
 }
 
 impl From<SharedLease> for SharedBuffer {
-    /// Keep the frozen view, without an allocation. Its own range is taken as
-    /// the storage it keeps alive, since a frozen buffer does not tell the
+    /// Keep the shared lease, without an allocation. Its own range is taken as
+    /// the storage it keeps alive, since a shared lease does not tell the
     /// size of the slot behind it: a view of a small part of a large slot
     /// keeps the whole slot alive, and retention is bounded only relative to
     /// the view, so [`BufferList::take_front`](crate::BufferList::take_front)
@@ -435,8 +435,8 @@ impl From<SharedLease> for SharedBuffer {
 }
 
 impl From<BufferSlice<SharedLease>> for SharedBuffer {
-    /// Keep the view's frozen buffer and its range, without an allocation.
-    /// The frozen buffer's whole range is taken as the storage it keeps
+    /// Keep the view's shared lease and its range, without an allocation.
+    /// The shared lease's whole range is taken as the storage it keeps
     /// alive, though the slot behind it may be larger, as for a
     /// [`SharedLease`].
     fn from(slice: BufferSlice<SharedLease>) -> Self {

@@ -53,8 +53,8 @@ pub(crate) const KEPT_LIMIT: usize = 64 << 10;
 /// [`StreamBufferLoan`] with [`lend`](Self::lend), and the bytes it read join
 /// the data with [`restore`](Self::restore).
 ///
-/// The storage is a heap block, or, with [`with_pool`](Self::with_pool), a
-/// pool slot when one is free and large enough. Reading the data, filling the
+/// The storage is a heap block, or, with [`with_provider`](Self::with_provider),
+/// a slot of the provider's pool when one is free and large enough. Reading the data, filling the
 /// spare room and advancing perform no atomic operation; sharing performs one
 /// per piece handed out. Its first storage holds what its first use asks for,
 /// such as a read's room up to a limit, so that a buffer created for a small
