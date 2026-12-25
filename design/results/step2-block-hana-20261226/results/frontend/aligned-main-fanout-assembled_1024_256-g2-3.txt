@@ -1,0 +1,7 @@
+# started on Sat Dec 26 01:36:11 2026
+
+4036959061,,cycles:u,1003154155,100.00,,
+6877421778,,instructions:u,1003154155,100.00,,
+1212035,,frontend_retired.dsb_miss:u,1003154155,100.00,,
+41219962,,dsb2mite_switches.count:u,1003154155,100.00,,
+83804635,,idq_uops_not_delivered.core:u,1003154155,100.00,,

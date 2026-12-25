@@ -1,0 +1,7 @@
+# started on Sat Dec 26 01:35:53 2026
+
+4009413551,,cycles:u,996546376,100.00,,
+8806898764,,instructions:u,996546376,100.00,,
+3502432627,,idq.mite_uops:u,996546376,100.00,,
+4904296664,,idq.dsb_uops:u,996546376,100.00,,
+154362733,,dsb2mite_switches.penalty_cycles:u,996546376,100.00,,
