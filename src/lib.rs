@@ -47,8 +47,9 @@
 //! leases. Without `std`, the spinlock and the waiters' transitions can make
 //! one task spin while another holding them is preempted. The pool wakes
 //! waiters while holding their list, so a woken waker only schedules its
-//! task: within `wake`, it returns no slot of the same pool and polls none of
-//! its `acquire`s, either of which would take the list again and never return.
+//! task: within `wake`, it returns no slot of the same pool and neither polls
+//! nor drops a pending `acquire` of it, any of which would take the list again
+//! and never return.
 
 #![no_std]
 #![warn(missing_docs)]

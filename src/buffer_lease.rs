@@ -8,7 +8,7 @@ use core::{ops::Range, ptr::NonNull, sync::atomic::Ordering};
 ///
 /// [`split_to`](Self::split_to) freezes the front of the lease's range as a view and leaves the lease with the rest, so a reader can hand out what it has read and keep writing after it in the same slot. After a split, the lease and its views hold the slot together, and it returns to the pool when the last of them is dropped; [`reclaim`](Self::reclaim) regains the whole slot once no view remains.
 ///
-/// Drop a lease in task context, never in an interrupt handler, in every build: dropping the last holder of a slot may wake a waiter, which runs its waker, arbitrary executor code. A handler records what completed, and a polled task drops the leases. A waker the pool wakes only schedules its task, returning no slot of the pool within `wake`. See [`SlotPool`](crate::SlotPool).
+/// Drop a lease in task context, never in an interrupt handler, in every build: dropping the last holder of a slot may wake a waiter, which runs its waker, arbitrary executor code. A handler records what completed, and a polled task drops the leases. A waker the pool wakes only schedules its task, returning no slot of the pool, and polling or dropping none of its pending `acquire`s, within `wake`. See [`SlotPool`](crate::SlotPool).
 pub struct BufferLease {
     slab: Option<NonNull<Slab>>,
     index: usize,
