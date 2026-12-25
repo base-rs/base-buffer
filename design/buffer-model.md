@@ -624,7 +624,7 @@ Decided by the user on 2026-12-25. Nothing in base-buffer or base-scheduler call
 
 ### Not taken: `try_clone`
 
-Decided by the user on 2026-12-25. A fallible clone for the two counts was not added: no legitimate caller can reach either limit, which takes about 2.1 billion live holders of one block or slot, or a leak; it would add surface to every type that clones; and adding it later is not breaking.
+Decided by the user on 2026-12-25. A fallible clone for the two counts was not added: no legitimate caller can reach either limit, which takes about 2.1 billion live holders of one block, `i32::MAX`, or `isize::MAX` of one slot, or a leak; it would add surface to every type that clones; and adding it later is not breaking.
 
 ### The waiters' count needs only a debug assertion
 
