@@ -40,7 +40,7 @@ use crate::stream_buffer::{KEPT_LIMIT, SHRINK_AFTER};
 ///
 /// A consumer takes the data a segment at a time, with [`data`](Self::data)
 /// and [`advance`](Self::advance), sends every segment at once from
-/// [`segments`](Self::segments) or [`fill_io_slices`](Self::fill_io_slices),
+/// [`segments`](Self::segments) or `fill_io_slices`,
 /// or keeps data beyond the list's next use with
 /// [`take_front`](Self::take_front). The owner keeps the list across reads
 /// and messages, and clears it before reusing it.

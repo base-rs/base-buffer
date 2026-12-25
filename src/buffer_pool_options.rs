@@ -41,7 +41,7 @@ impl BufferPoolOptions {
     }
 }
 
-/// [`BufferPoolOptions`] a pool cannot be built with: a zero count or size, an alignment that is not a power of two, or a total allocation that is not representable. With the `std` feature it converts into an [`std::io::Error`] of kind `InvalidInput`.
+/// [`BufferPoolOptions`] a pool cannot be built with: a zero count or size, an alignment that is not a power of two, or a total allocation that is not representable. With the `std` feature it converts into an `std::io::Error` of kind `InvalidInput`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferPoolOptionsError;
 
