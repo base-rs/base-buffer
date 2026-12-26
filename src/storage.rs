@@ -9,10 +9,15 @@
 //! of its window beside the owner, so reading the bytes never asks which kind
 //! holds them; only cloning, dropping and becoming unique again do.
 
-use crate::block::Block;
+use crate::block::{Block, COUNT_LIMIT, too_many_holders};
 use crate::slot_pool::PoolSlot;
+use crate::vector::Vector;
 use alloc::{sync::Arc, vec::Vec};
-use core::{mem::ManuallyDrop, ptr::NonNull};
+use core::{
+    mem::{ManuallyDrop, MaybeUninit},
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 /// How costly it is to keep storage alive, which decides whether data kept
 /// beyond a call shares its storage or is copied out of it.
@@ -38,23 +43,21 @@ pub(crate) enum Class {
 /// The operations of a provider's storage, one table for each kind, which a
 /// handle of that kind reaches through its [`Slot`].
 ///
-/// Every function takes the provider's state and the slot's index, as the
-/// slot was made with, and runs in task context, never in an interrupt
-/// handler: `release` may return the slot to a pool and wake one of its
-/// waiters.
+/// The handles count a slot's holders themselves, inline, in a count the
+/// provider keeps for each slot and sets to 1 as it hands the slot out, as
+/// Linux's `ubuf_info` keeps its count beside its callback; the table is
+/// called for the rest. Every function takes the provider's state and the
+/// slot's count, which tells the slot, as the slot was made with, and runs in
+/// task context, never in an interrupt handler: `release` may return the slot
+/// to a pool and wake one of its waiters.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct StorageTable {
-    /// Count one more holder of the slot.
-    pub(crate) retain: unsafe fn(NonNull<()>, usize),
-    /// Drop one holder of the slot; the last returns it to its provider.
-    pub(crate) release: unsafe fn(NonNull<()>, usize),
-    /// Whether the holder calling is the slot's only one, acquiring every
-    /// other holder's release of it.
-    pub(crate) is_unique: unsafe fn(NonNull<()>, usize) -> bool,
+    /// Take the slot back from its last holder, which has counted itself out.
+    pub(crate) release: unsafe fn(NonNull<()>, NonNull<AtomicU32>),
     /// The slot's bytes.
-    pub(crate) capacity: unsafe fn(NonNull<()>, usize) -> usize,
+    pub(crate) capacity: unsafe fn(NonNull<()>, NonNull<AtomicU32>) -> usize,
     /// The slot's first byte, from which every access to it derives.
-    pub(crate) base: unsafe fn(NonNull<()>, usize) -> NonNull<u8>,
+    pub(crate) base: unsafe fn(NonNull<()>, NonNull<AtomicU32>) -> NonNull<u8>,
     /// The storage's class.
     pub(crate) class: Class,
     /// For bounded storage, whether the provider has storage free, so that
@@ -62,55 +65,55 @@ pub(crate) struct StorageTable {
     pub(crate) available: unsafe fn(NonNull<()>) -> bool,
 }
 
-/// One counted holder of a provider's slot: its state, its index and the
-/// table of its operations. Dropping it releases the slot.
+/// One counted holder of a provider's slot: the slot's count of holders,
+/// first, where a pool slot's, a heap block's and a vector's handles have
+/// theirs, so that a handle counts all four the same way; the provider's
+/// state; and the table of its operations. Dropping the last holder releases
+/// the slot.
 #[cfg_attr(not(test), allow(dead_code))]
+#[repr(C)]
 pub(crate) struct Slot {
-    pub(crate) table: &'static StorageTable,
+    pub(crate) count: NonNull<AtomicU32>,
     pub(crate) state: NonNull<()>,
-    pub(crate) index: usize,
+    pub(crate) table: &'static StorageTable,
 }
 
 // SAFETY: a slot's provider state is shared between threads by design, its
 // counts are atomic, and its bytes are reached only through the windows of the
 // handles holding it, under their rules.
 unsafe impl Send for Slot {}
-// SAFETY: as for `Send`; a shared `Slot` reaches nothing but its table.
+// SAFETY: as for `Send`; a shared `Slot` reaches nothing but its count and
+// its table.
 unsafe impl Sync for Slot {}
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl Slot {
-    /// Another holder of the same slot.
-    #[inline]
-    pub(crate) fn share(&self) -> Self {
-        // SAFETY: this holder keeps the slot, and so its state, alive.
-        unsafe { (self.table.retain)(self.state, self.index) };
-        Self {
-            table: self.table,
-            state: self.state,
-            index: self.index,
-        }
+    /// The slot's count of holders, which the provider keeps.
+    #[inline(always)]
+    pub(crate) fn count(&self) -> &AtomicU32 {
+        // SAFETY: this holder keeps the slot, and so its count, alive.
+        unsafe { self.count.as_ref() }
     }
 
-    /// Whether this is the slot's only holder.
+    /// Whether this is the slot's only holder, acquiring every other
+    /// holder's release of it.
     #[inline]
     pub(crate) fn is_unique(&self) -> bool {
-        // SAFETY: as for `share`.
-        unsafe { (self.table.is_unique)(self.state, self.index) }
+        self.count().load(Ordering::Acquire) == 1
     }
 
     /// The slot's bytes.
     #[inline]
     pub(crate) fn capacity(&self) -> usize {
-        // SAFETY: as for `share`.
-        unsafe { (self.table.capacity)(self.state, self.index) }
+        // SAFETY: as for `count`.
+        unsafe { (self.table.capacity)(self.state, self.count) }
     }
 
     /// The slot's first byte, from which every access to it derives.
     #[inline]
     pub(crate) fn base(&self) -> NonNull<u8> {
-        // SAFETY: as for `share`.
-        unsafe { (self.table.base)(self.state, self.index) }
+        // SAFETY: as for `count`.
+        unsafe { (self.table.base)(self.state, self.count) }
     }
 
     /// Whether data kept from the slot may keep it: bounded storage while
@@ -119,46 +122,78 @@ impl Slot {
     pub(crate) fn keeps(&self) -> bool {
         match self.table.class {
             Class::Abundant => true,
-            // SAFETY: as for `share`.
+            // SAFETY: as for `count`.
             Class::Bounded => unsafe { (self.table.available)(self.state) },
             Class::Scarce => false,
         }
+    }
+
+    /// Give the slot back to its provider, as its last holder.
+    ///
+    /// # Safety
+    ///
+    /// This must be the last holder, counted out.
+    #[inline]
+    pub(crate) unsafe fn free(self) {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: as the caller guarantees.
+        unsafe { (this.table.release)(this.state, this.count) };
     }
 }
 
 impl Drop for Slot {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: this is one of the slot's holders, which it gives up.
-        unsafe { (self.table.release)(self.state, self.index) };
+        // As for a heap block: a holder the count shows alone is the last
+        // without a read-modify-write.
+        let count = self.count();
+        if count.load(Ordering::Acquire) == 1 || count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // SAFETY: the last holder releases it, once, and is not dropped
+            // again.
+            unsafe { core::ptr::read(self).free() };
+        }
     }
 }
 
 /// Whoever owns a handle's bytes. Moving the owner does not move the bytes,
 /// and every owner is `Send` and `Sync`.
+///
+/// The tag is a whole word, so that an owner is whole words with no padding,
+/// read and passed as words, and its values are chosen: static bytes are 0,
+/// and every counted kind's, a pool's slot, a heap block, a vector and
+/// another provider's slot, is odd, each holding a pointer to its count
+/// first, so that one test of the tag finds static bytes and one of its bit
+/// any counted kind, whose count one load then reaches. Tests of single bits
+/// are not merged into one switch over the tag, whose order the compiler
+/// would choose; the kinds behind an `Arc` are even.
+#[repr(usize)]
 pub(crate) enum Owner {
     /// Nothing to release: static bytes, or no storage at all.
-    Static,
-    /// A pool's slot, matched inline, and first, so that cloning tests for
-    /// it first, and beside another provider's slot, so that both are tested
-    /// as one range.
-    Pool(PoolSlot),
-    /// Another provider's slot, behind its table.
-    #[cfg_attr(not(test), allow(dead_code))]
-    Slot(Slot),
-    /// A heap block, matched inline.
-    Block(Block),
+    Static = 0,
+    /// A pool's slot.
+    Pool(PoolSlot) = 1,
+    /// A vector given behind its own `Arc`, all of which is the data.
+    Shared(Arc<Vec<u8>>) = 2,
+    /// A heap block.
+    Block(Block) = 3,
+    /// Held only to keep the bytes alive, which are read through the address.
+    Slice(#[allow(dead_code)] Arc<[u8]>) = 4,
     /// A vector given as data, all of which is the data, however it is cut
     /// into pieces.
-    Vec(Arc<Vec<u8>>),
+    Vec(Vector) = 5,
+    /// Held only to keep the bytes alive, which are read through the address.
+    Foreign(#[allow(dead_code)] Arc<dyn AsRef<[u8]> + Send + Sync>) = 6,
     /// A vector a stream buffer adopted as its storage, all of whose capacity
     /// a piece keeps alive, as for a heap block.
-    Adopted(Arc<Vec<u8>>),
-    /// Held only to keep the bytes alive, which are read through the address.
-    Slice(#[allow(dead_code)] Arc<[u8]>),
-    /// Held only to keep the bytes alive, which are read through the address.
-    Foreign(#[allow(dead_code)] Arc<dyn AsRef<[u8]> + Send + Sync>),
+    Adopted(Vector) = 7,
+    /// Another provider's slot, counted inline, and otherwise behind its
+    /// table.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Slot(Slot) = 9,
 }
+
+// The bit of the tag every counted kind's has set.
+const COUNTED: usize = 1;
 
 impl Owner {
     /// Whether both hold the same writable storage that a stream buffer may
@@ -168,25 +203,87 @@ impl Owner {
     pub(crate) fn same(&self, other: &Owner) -> bool {
         match (self, other) {
             (Owner::Block(this), Owner::Block(other)) => this.same(other),
-            (Owner::Adopted(this), Owner::Adopted(other)) => Arc::ptr_eq(this, other),
+            (Owner::Adopted(this), Owner::Adopted(other)) => this.same(other),
             (Owner::Pool(this), Owner::Pool(other)) => this.same(other),
             _ => false,
         }
     }
 
-    /// Another holder of the same storage.
-    #[inline]
-    pub(crate) fn share(&self) -> Self {
-        match self {
-            Owner::Static => Owner::Static,
-            Owner::Block(block) => Owner::Block(block.share()),
-            Owner::Pool(slot) => Owner::Pool(slot.share()),
-            Owner::Slot(slot) => Owner::Slot(slot.share()),
-            Owner::Vec(vector) => Owner::Vec(Arc::clone(vector)),
-            Owner::Adopted(vector) => Owner::Adopted(Arc::clone(vector)),
-            Owner::Slice(slice) => Owner::Slice(Arc::clone(slice)),
-            Owner::Foreign(owner) => Owner::Foreign(Arc::clone(owner)),
+    /// The count of a pool slot's, a heap block's or a vector's holders,
+    /// which each reaches through the pointer it holds first, so that they
+    /// are counted the same way; `None` for other kinds.
+    #[inline(always)]
+    pub(crate) fn count(&self) -> Option<&AtomicU32> {
+        if self.tag() & COUNTED == 0 {
+            return None;
         }
+        // SAFETY: a counted kind's first word is the pointer to its count,
+        // which this holder keeps alive.
+        Some(unsafe {
+            &*core::ptr::from_ref(self)
+                .cast::<*const AtomicU32>()
+                .add(1)
+                .read()
+        })
+    }
+
+    // The tag, the owner's first word, as `repr(usize)` lays it out.
+    #[inline(always)]
+    fn tag(&self) -> usize {
+        // SAFETY: as for `count`.
+        unsafe { core::ptr::from_ref(self).cast::<usize>().read() }
+    }
+
+    // Whether the owner is static bytes, by its tag, tested apart from the
+    // counted kinds' bit so that neither test is merged into the other.
+    #[inline(always)]
+    fn is_static(&self) -> bool {
+        self.tag() == 0
+    }
+
+    /// Count another holder of a vector behind its own `Arc`, of a slice or
+    /// of a foreign owner, inline, which a bitwise copy of this owner then
+    /// is; other kinds are counted apart.
+    #[inline(always)]
+    pub(crate) fn retain_shared(&self) {
+        match self {
+            Owner::Shared(vector) => core::mem::forget(Arc::clone(vector)),
+            Owner::Slice(slice) => core::mem::forget(Arc::clone(slice)),
+            Owner::Foreign(owner) => core::mem::forget(Arc::clone(owner)),
+            _ => unreachable!("counted and static owners are counted apart"),
+        }
+    }
+
+    /// Another holder of the same storage, inline: a pool's slot, a heap
+    /// block, a vector and another provider's slot are counted alike, owners
+    /// behind an `Arc` by the `Arc`, and static bytes need nothing; the
+    /// copy is then the new holder, whatever the kind. Nothing is called but
+    /// to panic or abort, so that the paths meet with nothing to merge and
+    /// nothing kept across a call.
+    #[inline(always)]
+    pub(crate) fn share(&self) -> Self {
+        if let Some(count) = self.count() {
+            if count.fetch_add(1, Ordering::Relaxed) >= COUNT_LIMIT {
+                too_many_holders(count);
+            }
+        } else if !self.is_static() {
+            self.retain_shared();
+        }
+        // SAFETY: the owner's count, if any, now counts the copy, which holds
+        // the same storage.
+        unsafe { self.copy() }
+    }
+
+    /// A bitwise copy, word by word, so that the copy is kept in registers
+    /// rather than copied through memory.
+    ///
+    /// # Safety
+    ///
+    /// The copy must be counted as a holder of the storage.
+    #[inline(always)]
+    unsafe fn copy(&self) -> Self {
+        // SAFETY: an owner's words are an owner; the caller counts the copy.
+        unsafe { core::mem::transmute::<[MaybeUninit<usize>; WORDS], Owner>(words(self)) }
     }
 
     /// The storage's class.
@@ -200,28 +297,123 @@ impl Owner {
     }
 }
 
-/// Drop a handle's owner, once, from the handle's drop: a pool's slot is
-/// returned inline, static bytes need nothing, and other owners are dropped
-/// out of line, by value, so that dropping a handle stays small enough to
-/// inline and its fields are read where they are.
+/// Drop a handle's owner, once, from the handle's drop: static bytes need
+/// nothing, tested first where `STATIC_FIRST`, as by the shared handle, whose
+/// static headers lists drop often; a pool's slot is counted out and returned
+/// inline, tested next, so that where its kind is known, as where a pool's
+/// buffer is acquired and dropped, the tests fold away; the count of a heap
+/// block, a vector or another provider's slot is decremented inline; the
+/// last holder's free and the owners behind an `Arc` are dropped out of line,
+/// as the owner's words in registers, so that dropping a handle stays small
+/// enough to inline and its fields stay where they are.
+///
+/// A holder the count shows alone is the last without a read-modify-write,
+/// so that it writes nothing a neighbouring slot's count shares a line with;
+/// the acquire load orders every earlier holder's accesses before the free.
+/// Otherwise the decrement both releases this holder's accesses and, when it
+/// was the last after all, acquires the others'.
 #[inline(always)]
-pub(crate) fn drop_owner(owner: &mut ManuallyDrop<Owner>) {
-    if let Owner::Pool(slot) = &mut **owner {
-        // SAFETY: the slot is dropped once, here, and the owner never.
-        unsafe { core::ptr::drop_in_place(slot) };
-    } else if !matches!(**owner, Owner::Static) {
-        // SAFETY: the owner is taken once, here, and never used again.
-        drop_other(unsafe { ManuallyDrop::take(owner) });
+pub(crate) fn drop_owner<const STATIC_FIRST: bool>(owner: &mut ManuallyDrop<Owner>) {
+    if STATIC_FIRST && owner.is_static() {
+    } else if let Owner::Pool(slot) = &**owner {
+        // The last of several stores the free slot's count back as it finds
+        // itself the last.
+        let readers = slot.readers();
+        if readers.load(Ordering::Acquire) == 1 || crate::slot_pool::last_of_several(readers) {
+            // SAFETY: the owner is dropped once, here, and never used again.
+            unsafe { core::ptr::read(slot).free() };
+        }
+    } else if let Some(count) = owner.count() {
+        if count.load(Ordering::Acquire) == 1 || count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // SAFETY: as for the slot.
+            unsafe { free(owner) };
+        }
+    } else if STATIC_FIRST || !owner.is_static() {
+        let [tag, first, second, third] = words(owner);
+        // SAFETY: as for the slot.
+        unsafe { drop_other(tag, first, second, third) };
     }
 }
 
-#[inline(never)]
-fn drop_other(owner: Owner) {
-    if let Owner::Block(block) = owner {
-        drop(block);
-    } else {
-        drop(owner);
+// An owner is four words: its tag and up to three of its kind's.
+const WORDS: usize = 4;
+const _: () = assert!(size_of::<Owner>() == WORDS * size_of::<usize>());
+
+// An owner's words, each read apart, so that an owner kept in registers stays
+// there; any may be padding, which `MaybeUninit` keeps.
+#[inline(always)]
+fn words(owner: &Owner) -> [MaybeUninit<usize>; WORDS] {
+    let words = core::ptr::from_ref(owner).cast::<MaybeUninit<usize>>();
+    // SAFETY: an owner is whole words, within it.
+    unsafe {
+        [
+            words.read(),
+            words.add(1).read(),
+            words.add(2).read(),
+            words.add(3).read(),
+        ]
     }
+}
+
+// Free the storage the last holder of a heap block, a vector or another
+// provider's slot, counted out, held. The owner goes out of line as its
+// words, in registers, so that nothing is copied to the stack for the call.
+//
+// # Safety
+//
+// The owner must be a counted one other than a pool's slot, its last holder,
+// and never used again.
+#[inline(always)]
+unsafe fn free(owner: &ManuallyDrop<Owner>) {
+    let [tag, count, first, second] = words(owner);
+    // SAFETY: as the caller guarantees.
+    unsafe { free_words(first, second, tag, count) };
+}
+
+// # Safety
+//
+// As for `free`, of the owner whose words these are.
+#[inline(never)]
+unsafe fn free_words(
+    first: MaybeUninit<usize>,
+    second: MaybeUninit<usize>,
+    tag: MaybeUninit<usize>,
+    count: MaybeUninit<usize>,
+) {
+    // SAFETY: the words of an owner, in order; held so that nothing is
+    // dropped but by the arm that frees it.
+    let mut owner = ManuallyDrop::new(unsafe {
+        core::mem::transmute::<[MaybeUninit<usize>; WORDS], Owner>([tag, count, first, second])
+    });
+    // SAFETY: the last holder frees its storage, once.
+    unsafe {
+        match &mut *owner {
+            Owner::Block(block) => core::ptr::read(block).free(),
+            Owner::Vec(vector) | Owner::Adopted(vector) => core::ptr::read(vector).free(),
+            Owner::Slot(slot) => core::ptr::read(slot).free(),
+            _ => unreachable!("only a block, a vector or a slot is freed so"),
+        }
+    }
+}
+
+// Drop an owner behind an `Arc`, as its words, in registers, so that the
+// handle dropping it need not be kept on the stack to pass it.
+//
+// # Safety
+//
+// The words of an owner, which is dropped once, here, and never used again.
+#[cold]
+#[inline(never)]
+unsafe fn drop_other(
+    tag: MaybeUninit<usize>,
+    first: MaybeUninit<usize>,
+    second: MaybeUninit<usize>,
+    third: MaybeUninit<usize>,
+) {
+    // SAFETY: as the caller guarantees.
+    drop(unsafe {
+        core::mem::transmute::<[MaybeUninit<usize>; WORDS], Owner>([tag, first, second, third])
+    });
 }
 
 #[cfg(test)]

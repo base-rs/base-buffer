@@ -46,13 +46,14 @@ impl BytePointer {
     }
 }
 
-// The most holders a block has at once: sharing past it panics, having
-// undone its count, long before the count could wrap. Unit tests reach it
-// through real clones.
+// The most holders a pool's slot, a block or a vector has at once: sharing
+// past it panics, having undone its count, long before the count could wrap.
+// Half the count's range, as `Arc` bounds its own, so that the test is the
+// sign of the incremented count. Unit tests reach it through real clones.
 #[cfg(not(test))]
-const COUNT_LIMIT: u32 = i32::MAX as u32;
+pub(crate) const COUNT_LIMIT: u32 = 1 << 31;
 #[cfg(test)]
-const COUNT_LIMIT: u32 = 128;
+pub(crate) const COUNT_LIMIT: u32 = 128;
 
 // Eight bytes, after the bytes, so that a block of a common size, such as a
 // copied kilobyte, stays within the allocator's size class for that size
@@ -224,21 +225,6 @@ impl Block {
         self.header().count.load(Ordering::Acquire) == 1
     }
 
-    /// Another handle to the same block.
-    ///
-    /// # Panics
-    ///
-    /// Past the count's limit, having undone the count.
-    #[inline]
-    pub(crate) fn share(&self) -> Self {
-        if self.header().count.fetch_add(1, Ordering::Relaxed) >= COUNT_LIMIT {
-            too_many_holders(&self.header().count);
-        }
-        Self {
-            header: self.header,
-        }
-    }
-
     /// Reallocate the block, unique, to at least `capacity` bytes, rounded up
     /// to whole units, keeping its first bytes; addresses into the old block
     /// become invalid. When the size cannot be represented or allocated, the
@@ -259,13 +245,13 @@ impl Block {
 }
 
 // Undo an increment past the count's limit, then panic. The holders already
-// counted keep the count above one, so the decrement never frees the block;
-// increments racing this one each undo their own.
+// counted keep the count above one, so the decrement never frees the block
+// or vector; increments racing this one each undo their own.
 #[cold]
 #[inline(never)]
-fn too_many_holders(count: &AtomicU32) -> ! {
+pub(crate) fn too_many_holders(count: &AtomicU32) -> ! {
     count.fetch_sub(1, Ordering::Relaxed);
-    panic!("too many holders of one block");
+    panic!("too many holders of one block or vector");
 }
 
 impl Drop for Block {
@@ -282,10 +268,27 @@ impl Drop for Block {
         if header.count.load(Ordering::Acquire) == 1
             || header.count.fetch_sub(1, Ordering::AcqRel) == 1
         {
-            // SAFETY: the last handle frees the allocation, once, with the
-            // layout of its units.
-            unsafe { dealloc(self.bytes().0.as_ptr(), layout(self.units())) };
+            // SAFETY: the last handle frees it, once, and is not dropped
+            // again.
+            unsafe { core::ptr::read(self).free() };
         }
+    }
+}
+
+impl Block {
+    /// Free the block, as its last handle, out of line, so that dropping a
+    /// handle stays small enough to inline; the handle, one pointer, is
+    /// passed in a register.
+    ///
+    /// # Safety
+    ///
+    /// This must be the last handle, counted out.
+    #[inline(never)]
+    pub(crate) unsafe fn free(self) {
+        let this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: the last handle frees the allocation, once, with the
+        // layout of its units.
+        unsafe { dealloc(this.bytes().0.as_ptr(), layout(this.units())) };
     }
 }
 

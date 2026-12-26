@@ -2,6 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::*;
+use crate::block::COUNT_LIMIT;
 use futures_lite::future::{block_on, poll_once};
 use std::{
     boxed::Box,
@@ -25,7 +26,7 @@ fn flags(pool: &SlotPool) -> Vec<bool> {
 // them, restores the free slot's count; any other only decrements it.
 #[test]
 fn the_last_of_several_holders_restores_the_free_count() {
-    let readers = AtomicUsize::new(2);
+    let readers = AtomicU32::new(2);
     assert!(!last_of_several(&readers));
     assert_eq!(readers.load(Ordering::Relaxed), 1);
     assert!(last_of_several(&readers));

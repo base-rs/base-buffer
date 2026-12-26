@@ -8,9 +8,10 @@ use alloc::{boxed::Box, sync::Arc, vec};
 use core::{
     cell::UnsafeCell,
     future::poll_fn,
+    mem::ManuallyDrop,
     pin::pin,
     ptr::NonNull,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
     task::Poll,
 };
 use waiters::{Waiter, Waiters};
@@ -29,7 +30,7 @@ pub(crate) struct Slot {
     // The buffers holding the slot; 1 while it is free, as for the one
     // holder an acquire makes, so that neither taking it nor returning it
     // from its one holder writes the count.
-    pub(crate) readers: AtomicUsize,
+    pub(crate) readers: AtomicU32,
 }
 
 pub(crate) struct Pool {
@@ -53,12 +54,6 @@ pub(crate) const WIDTH: usize = usize::BITS as usize - 2;
 // words, or its last unflags them, so that those transitions happen one at a
 // time, as a lock would order them.
 const CHANGING: usize = 1 << (usize::BITS - 1);
-
-// Unit tests reach the ownership limit through real clones. Production keeps the same conservative ceiling as Arc's reference count.
-#[cfg(not(test))]
-pub(crate) const COUNT_LIMIT: usize = isize::MAX as usize;
-#[cfg(test)]
-pub(crate) const COUNT_LIMIT: usize = 128;
 
 // Each physical slot has one persistent strong ownership claim. Its availability bit, or the group of buffers holding the slot, counted in its readers, owns that claim. Pool handles retain a separate owner while acquisition is possible. Closing the pool retires idle claims; outstanding holders retire theirs when the last of them returns the slot.
 pub(crate) struct Slab {
@@ -108,7 +103,7 @@ impl SlotPool {
         let slab = Arc::new(Slab {
             slots: (0..buffer_count)
                 .map(|_| Slot {
-                    readers: AtomicUsize::new(1),
+                    readers: AtomicU32::new(1),
                 })
                 .collect(),
             bytes,
@@ -362,22 +357,15 @@ impl Slab {
     }
 }
 
-// Undo an increment past the readers' limit, then panic. The holders already
-// counted keep the count above zero, so the decrement never returns the
-// slot; increments racing this one each undo their own.
-#[cold]
-#[inline(never)]
-fn too_many_readers(readers: &AtomicUsize) -> ! {
-    readers.fetch_sub(1, Ordering::Relaxed);
-    panic!("too many holders of one pool slot");
-}
-
 /// One counted holder of a pool's slot, in the slot's readers, matched inline
 /// rather than through a provider's table: the slab, the slot's count, which
-/// cloning and dropping reach without the slab, and its index.
+/// cloning and dropping reach without the slab, and its index. The count
+/// comes first, where a heap block's and a vector's handles have theirs, so
+/// that a handle counts all three the same way.
+#[repr(C)]
 pub(crate) struct PoolSlot {
+    readers: NonNull<AtomicU32>,
     slab: NonNull<Slab>,
-    readers: NonNull<AtomicUsize>,
     index: usize,
 }
 
@@ -397,26 +385,11 @@ impl PoolSlot {
         unsafe { self.slab.as_ref() }
     }
 
-    // The slot's count of holders, within the slab.
-    #[inline]
-    fn readers(&self) -> &AtomicUsize {
+    /// The slot's count of holders, within the slab.
+    #[inline(always)]
+    pub(crate) fn readers(&self) -> &AtomicU32 {
         // SAFETY: as for `slab`; the count is the slot's own, in the slab.
         unsafe { self.readers.as_ref() }
-    }
-
-    /// Another holder of the same slot. Holders share their slot's one slab
-    /// claim, so their own count is guarded: past the limit, the increment is
-    /// undone and this panics, long before the count could wrap.
-    #[inline]
-    pub(crate) fn share(&self) -> Self {
-        if self.readers().fetch_add(1, Ordering::Relaxed) >= COUNT_LIMIT {
-            too_many_readers(self.readers());
-        }
-        Self {
-            slab: self.slab,
-            readers: self.readers,
-            index: self.index,
-        }
     }
 
     /// Whether `other` holds the same slot.
@@ -473,6 +446,22 @@ impl Drop for PoolSlot {
     }
 }
 
+impl PoolSlot {
+    /// Return the slot, as its last holder, from a handle that counted itself
+    /// out, alone or as the last of several, which stored the free slot's
+    /// count of 1 back.
+    ///
+    /// # Safety
+    ///
+    /// This must be the last holder, counted out.
+    #[inline(always)]
+    pub(crate) unsafe fn free(self) {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: as the caller guarantees.
+        unsafe { Slab::release(this.slab, this.index) };
+    }
+}
+
 // Whether a holder that saw others is the last after all, as when another
 // dropped its share since. The alone holder returns its slot without writing
 // the count, so that returning slots does not write the line of the counts
@@ -480,7 +469,7 @@ impl Drop for PoolSlot {
 // free slot's count of 1 back, which the release that follows publishes with
 // the slot. Apart from the drop, so that its tests reach it without a race.
 #[inline(always)]
-fn last_of_several(readers: &AtomicUsize) -> bool {
+pub(crate) fn last_of_several(readers: &AtomicU32) -> bool {
     if readers.fetch_sub(1, Ordering::AcqRel) != 1 {
         return false;
     }

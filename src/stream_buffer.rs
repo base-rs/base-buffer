@@ -7,6 +7,7 @@ use crate::{
     block::{Block, BytePointer},
     shared_buffer::bounded,
     storage::Owner,
+    vector::Vector,
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::{
@@ -452,7 +453,7 @@ impl StreamBuffer {
         let base = BytePointer(NonNull::new(data.as_mut_ptr()).expect("a vector's address"));
         self.release();
         self.storage =
-            OwnedBuffer::from_parts(Owner::Adopted(Arc::new(data)), base, capacity, 0, 0);
+            OwnedBuffer::from_parts(Owner::Adopted(Vector::new(data)), base, capacity, 0, 0);
         self.tail = length;
         self.end = capacity;
         self.offered = length;
@@ -600,12 +601,13 @@ impl StreamBuffer {
         assert!(n <= loan.length, "restored past the lent room");
         if !self.lent_here(&loan) {
             self.extend(&loan.data()[..n]);
-            return;
+        } else {
+            self.end = self.capacity();
+            self.tail += n;
+            self.offered = self.tail;
+            self.lent = 0;
         }
-        self.end = self.capacity();
-        self.tail += n;
-        self.offered = self.tail;
-        self.lent = 0;
+        loan.release();
     }
 
     // Whether `loan` is this buffer's room still, whole: lent from its
@@ -662,7 +664,7 @@ impl StreamBuffer {
                 Owner::Block(block) => whole || block.is_unique(),
                 Owner::Pool(slot) => whole || slot.is_unique(),
                 // `get_mut` acquires every other holder's release of the vector.
-                Owner::Adopted(vector) => whole || Arc::get_mut(vector).is_some(),
+                Owner::Adopted(vector) => whole || vector.is_unique(),
                 _ => false,
             };
         if reclaimed {

@@ -2,6 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{Block, COUNT_LIMIT};
+use crate::{SharedBuffer, storage::Owner};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::atomic::Ordering,
@@ -10,12 +11,12 @@ use std::{
 
 #[test]
 fn sharing_past_the_count_limit_panics_and_undoes_its_count() {
-    let block = Block::allocate(1);
-    let mut handles = Vec::new();
-    for _ in 0..COUNT_LIMIT - 1 {
-        handles.push(block.share());
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| block.share()));
+    let shared = SharedBuffer::copy_from_slice(&[1]);
+    let Owner::Block(block) = &*shared.owner else {
+        panic!("a copied buffer is a heap block's");
+    };
+    let handles: Vec<_> = (1..COUNT_LIMIT).map(|_| shared.clone()).collect();
+    let result = catch_unwind(AssertUnwindSafe(|| shared.clone()));
     assert!(result.is_err());
     // The refused share took its count back, so the block is freed once
     // every handle is dropped, as Miri checks.

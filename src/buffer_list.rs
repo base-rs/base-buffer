@@ -122,7 +122,23 @@ struct Rest {
     peak: usize,
 }
 
+#[cold]
+#[inline(never)]
+fn drop_empty(data: SharedBuffer) {
+    drop(data);
+}
+
 impl Rest {
+    // Drop every entry, out of line, so that dropping a list's first segment
+    // stays small enough to inline where the list is cleared.
+    #[inline(never)]
+    fn empty(&mut self) {
+        self.entries.clear();
+        self.own = 0;
+        self.consumed = 0;
+        self.keep_room();
+    }
+
     // As the queue empties, keep its memory while it keeps being needed. Past
     // `KEPT_LIMIT` it returns to `KEPT` at once, however much that emptying
     // held. Otherwise an emptying that held more than half of it, or a queue
@@ -248,10 +264,13 @@ impl BufferList {
     }
 
     // Converted apart, so that pushing a `SharedBuffer` moves it no more
-    // than once.
+    // than once; empty data is dropped out of line, so that pushing stays
+    // small enough to inline.
     #[inline]
     fn push_buffer(&mut self, data: SharedBuffer) {
-        if !data.is_empty() {
+        if data.is_empty() {
+            drop_empty(data);
+        } else {
             self.push_shared(data);
         }
     }
@@ -259,7 +278,8 @@ impl BufferList {
     // Whether given data of `length` bytes is copied into the own storage.
     #[inline]
     fn copies(&self, length: usize) -> bool {
-        length <= COPIED_GIVEN.min(self.own.read_size())
+        // Two tests, so that a large piece is shared after one.
+        length <= COPIED_GIVEN && length <= self.own.read_size()
     }
 
     // Add `data`, not empty, after the data: the own data before it stays
@@ -635,7 +655,7 @@ impl BufferList {
     // before it, or none does.
     #[inline]
     fn next_shared(&mut self) {
-        self.first = None;
+        crate::shared_buffer::clear(&mut self.first);
         let Some(rest) = &mut self.rest else {
             return;
         };
@@ -662,19 +682,17 @@ impl BufferList {
     }
 
     // Drop every shared segment, keeping the queue's memory as `keep_room`
-    // decides.
-    #[inline]
+    // decides. Inlined whole, as small as dropping the first segment is, so
+    // that clearing a list calls nothing for one segment.
+    #[inline(always)]
     fn drop_shared(&mut self) {
-        self.first = None;
+        crate::shared_buffer::clear(&mut self.first);
         self.front = 0;
         self.shared = 0;
         if let Some(rest) = &mut self.rest
             && !rest.entries.is_empty()
         {
-            rest.entries.clear();
-            rest.own = 0;
-            rest.consumed = 0;
-            rest.keep_room();
+            rest.empty();
         }
     }
 
@@ -786,7 +804,7 @@ impl BufferList {
             return;
         }
         n -= first.len();
-        self.first = None;
+        crate::shared_buffer::clear(&mut self.first);
         self.shared = 0;
         self.front = 0;
         self.own.truncate(self.own.len() - n);

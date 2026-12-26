@@ -135,7 +135,7 @@ One `OwnedBuffer` and one `SharedBuffer` represent every kind of storage, and re
 | Device | a driver's DMA buffers: device-visible, physically contiguous | its driver's free list or receive ring | scarce for receive, bounded for transmit |
 | Foreign | a vector, `Arc<[u8]>`, static bytes, any owner (shared only) | its owner's drop | abundant |
 
-- **Representation.** The kind is a small enum in the handle, not a header in the storage: a heap block keeps its 8-byte header after the bytes, since a 16-byte header cost 10% on copied kilobytes by pushing them past glibc's per-thread cache size ([buffers design](buffers.md#measurements)). Heap blocks and, since 2026-12-27, the pool's slots match inline; registered, provided and device storage share one variant holding a pointer to the provider's state, a slot index and a `&'static` table of `retain`, `release`, `capacity` and `class`, so a driver adds a kind without a change to base-buffer, as Linux's `ubuf_info` callback and DPDK's external buffer free callback do. The drop path is one match and, for the provider variant, one indirect call.
+- **Representation.** The kind is a small enum in the handle, not a header in the storage: a heap block keeps its 8-byte header after the bytes, since a 16-byte header cost 10% on copied kilobytes by pushing them past glibc's per-thread cache size ([buffers design](buffers.md#measurements)). Heap blocks and, since 2026-12-27, the pool's slots match inline; registered, provided and device storage share one variant holding a pointer to the slot's count, a pointer to the provider's state and a `&'static` table of `release`, `capacity`, `base` and `class`, so a driver adds a kind without a change to base-buffer, as Linux's `ubuf_info` callback and DPDK's external buffer free callback do. Since the [fan-out record](#fan-out-no-slower-than-main) of 2026-12-27, every counted kind holds a pointer to its count first and the handles count it inline, as `ubuf_info`'s count beside its callback and DPDK's `refcnt` beside its free callback are, so the table is called only to release the slot. The drop path is one test of the tag and, for the provider variant's last holder, one indirect call.
 - **Soundness rules.** Storage does not move while any handle reaches it, so every kind is `IoBuf`. An owned window is disjoint from every other holder's, which makes it writable; a shared window is never written, and its storage is written again only after the last holder drops it, which the release's ordering publishes. A device buffer is handed back to its device only on the last drop, never while a handle can read it. A provided or device receive buffer that is kept pins ring capacity, so it is copied when kept beyond the call, by the scarcity rule.
 - **Coherence.** base-kernel runs on x86-64, whose DMA is cache-coherent; a provider on a platform that is not would synchronise at hand-over, inside its `release` and allocation, beneath the interface.
 
@@ -581,7 +581,7 @@ The layer then pushes a segment of its own before the window. Declared room make
 
 ### Storage kinds as an enum in the handle with a provider table
 
-Heap blocks match inline, keeping their 8-byte header after the bytes; pool, registered, provided and device storage share one variant holding the provider's state, a slot index and a `&'static` table of `retain`, `release`, `capacity` and `class`. Measured: `as_slice` and deref compile to the same instructions as 0.2.0's, the prototype's `SharedBytes` shrinks from 64 to 48 bytes, and clone and drop are faster. Reversed for the pool's slots on 2026-12-27, which have a variant of their own, matched inline, so that sharing a slot is no slower than step 3's lease ([below](#sharing-a-pool-slot-no-slower-than-step-3s-lease)); the table stays for other providers.
+Heap blocks match inline, keeping their 8-byte header after the bytes; pool, registered, provided and device storage share one variant holding the provider's state, a slot index and a `&'static` table of `retain`, `release`, `capacity` and `class`. Measured: `as_slice` and deref compile to the same instructions as 0.2.0's, the prototype's `SharedBytes` shrinks from 64 to 48 bytes, and clone and drop are faster. Reversed for the pool's slots on 2026-12-27, which have a variant of their own, matched inline, so that sharing a slot is no slower than step 3's lease ([below](#sharing-a-pool-slot-no-slower-than-step-3s-lease)); the table stays for other providers. Revised again on 2026-12-27 by the [fan-out record](#fan-out-no-slower-than-main): the variant holds the slot's count, the provider's state and the table, the handles count every holder inline, and the table loses `retain` and `is_unique`, so it keeps `release`, `capacity`, `base`, `class` and `available`.
 
 ### The scarcity rule
 
@@ -715,6 +715,51 @@ What is left, and why:
 
 - **Cloning and dropping a pool's slot alone:** 34 against the lease's 32 to clone, and 54 against 47 to clone and drop. The clone saves one register for another provider's slot, whose out-of-line clone returns through the caller's return slot. The drop tests for static bytes and reads the count before its decrement, so that a holder alone returns its slot without an atomic read-modify-write, which a lease never needed. Acquiring a slot, sharing it and dropping it costs 136 against the lease's 145, which pays for both.
 - **Acquiring, writing and dropping a slot:** 124 against the lease's 118, since an `OwnedBuffer` of a slot may have been split, or shared and the share dropped. Its drop tests for static bytes and reads the reader count, where a lease's knew itself alone.
+
+Revised the same day by the [fan-out record](#fan-out-no-slower-than-main): the pool's variant holds the reader count first, every counted kind is cloned and dropped by the same inline count, out-of-line drops take the owner's words in registers rather than the owner by value, and the kinds are tested by the tag's bits rather than in order.
+
+### Fan-out no slower than main
+
+Set by the user on 2026-12-27, before the releases: the fan-out of a shared payload of 16 KiB or more, `shared`, `adopted` and `assembled`, to 16 or 256 recipients, at most main's 285 instructions a recipient, and `shared` of 2,049 bytes or more to one recipient at most main's 346; the targets of [sharing a pool slot](#sharing-a-pool-slot-no-slower-than-step-3s-lease) held, and no rise elsewhere in the [counts table](buffers.md#measurements). As before, a simpler interface must not cost performance, so the implementation changes, not the interface: one owned and one shared type.
+
+Every target is met. Counted locally with `perf stat -e instructions:u`, in base-http's WebSocket fan-out benchmark built against each, instructions a recipient:
+
+| Fan-out | Main | Before | Now |
+| --- | --- | --- | --- |
+| `shared`, 16 KiB to 16 | 285 | 326 | 281 |
+| `adopted` and `assembled`, 16 KiB to 16 | 285 | 326 | 281 |
+| `shared`, `adopted` and `assembled`, 16 KiB to 256 | 281 | 322 | 277 |
+| `shared`, 2,049 bytes to 1 | 346 | 390 | 341 |
+| `built`, 16 KiB to 16 | 290 | 315 | 281 |
+| `shared`, 16 bytes to 1 | 304 | 309 | 301 |
+| `shared`, 1 KiB to 1 | 368 | 373 | 365 |
+
+And the targets of sharing a pool slot, with the same probes as there:
+
+| Path, instructions per iteration | Target | Before | Now |
+| --- | --- | --- | --- |
+| A slot shared, cloned and both dropped | 177 | 177 | 172 |
+| A heap block's clone | 31 | 31 | 29 |
+| A heap block's clone dropped | 63 | 63 | 51 |
+| A heap block shared, cloned and both dropped | 272 | 272 | 260 |
+| A static buffer's clone dropped | 42 | 42 | 38 |
+| `HeapBufferPool::try_acquire`, read and dropped | 123 | 123 | 123 |
+| The same through the pool trait | 149 | 149 | 148 |
+| The same, shared, cloned and both dropped | 166 | 166 | 165 |
+
+A vector's clone dropped went from 70 to 51, and a 16 KiB vector or block given to a list and sent from 221 and 215 to 208. No row of the counts table rose.
+
+What it took:
+
+- **Every counted kind holds a pointer to its count first.** A heap block, a vector given as data or adopted, another provider's slot and a pool's slot each hold, as their first word after the tag, a pointer to a 32-bit count, so cloning and dropping count any of them with the same load and the same atomic, inline, whatever the kind. The pool's slot holds its reader count first, then the slab and the index. Counts are limited to 2³¹, one limit for every kind, so that an increment and its test are one instruction and one branch.
+- **A vector is counted as a block is.** A vector given as data or adopted is held in an allocation of its own, its count first, rather than behind an `Arc<Vec<u8>>`, so cloning and dropping it are a block's. This reverses the vector owners behind an `Arc`. `From<Arc<Vec<u8>>>` keeps the caller's `Arc` without a copy, as an owner of its own, counted by the `Arc`.
+- **Another provider's slot is counted by the handles,** in a count the provider keeps for each slot and sets to 1 as it hands it out, as Linux's `ubuf_info` and DPDK's external buffers are. The table loses `retain` and `is_unique`; its other functions take the provider's state and the slot's count, which tells the slot; `release` is called once, by the last holder. This reverses 2026-12-23's table of `retain` and `release`.
+- **Kinds are told apart by the tag's bits.** The tag is a whole word with chosen values: static bytes are 0 and every counted kind's is odd, so static bytes are one test of the tag against zero and the counted kinds one test of a bit. Tags in ranges let the compiler merge every test into one switch, ordered as it chose, which cost one path or another 1 to 3 instructions in every order tried.
+- **A clone is inline, with no call.** It counts a counted kind, an `Arc`'s owner by an inline clone it forgets, and nothing for static bytes, then copies the owner's words. Any call on the path, or a copy returned through the caller's return slot, put the clone on the stack in the fan-out, 10 to 15 instructions more.
+- **A drop's last holder calls out of line with the owner's words in registers.** The shared handle tests for static bytes, which lists' headers often are, then a pool's slot; the owned buffer tests for a pool's slot first; both then test the counted kinds, and drop the rest. A slot is returned inline. A block, a vector or another provider's slot is freed out of line, and the owners behind an `Arc` are dropped out of line too, in a cold function. Both take the owner as its four words in registers, so the handle stays in registers: passing the owner by value kept a buffer returned from `try_acquire` on the stack, 14 instructions more through the pool trait, and passing it by reference cost the list paths up to 12.
+- **Drops the compiler did not inline are inline.** The list's first segment and a restored loan are dropped by inline functions where the drop glue had become a call.
+
+The lone holder still writes nothing to the count, as [before](#sharing-a-pool-slot-no-slower-than-step-3s-lease).
 
 ### A framed segment goes into a list directly
 

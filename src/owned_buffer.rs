@@ -3,8 +3,9 @@
 
 use crate::block::{Block, BytePointer};
 use crate::storage::Owner;
+use crate::vector::Vector;
 use crate::{IoBuf, IoBufMut, SharedBuffer};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use core::{
     fmt,
     mem::ManuallyDrop,
@@ -287,7 +288,17 @@ impl OwnedBuffer {
 impl Drop for OwnedBuffer {
     #[inline(always)]
     fn drop(&mut self) {
-        crate::storage::drop_owner(&mut self.owner);
+        crate::storage::drop_owner::<false>(&mut self.owner);
+    }
+}
+
+impl OwnedBuffer {
+    /// Drop the buffer inline wherever it is called, as its drop glue may
+    /// not be.
+    #[inline(always)]
+    pub(crate) fn release(self) {
+        let mut this = ManuallyDrop::new(self);
+        crate::storage::drop_owner::<false>(&mut this.owner);
     }
 }
 
@@ -303,9 +314,9 @@ impl From<Vec<u8>> for OwnedBuffer {
     fn from(mut bytes: Vec<u8>) -> Self {
         let length = bytes.len();
         // Taken without a reference to the bytes, so that moving the vector
-        // into its `Arc` does not invalidate it.
+        // into its allocation does not invalidate it.
         let address = BytePointer(NonNull::new(bytes.as_mut_ptr()).expect("a vector's address"));
-        Self::from_parts(Owner::Vec(Arc::new(bytes)), address, length, 0, 0)
+        Self::from_parts(Owner::Vec(Vector::new(bytes)), address, length, 0, 0)
     }
 }
 
