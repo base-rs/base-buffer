@@ -1,5 +1,9 @@
 # Releases
 
+## v0.4.1
+
+- Wake a pool's waiters after releasing their list, so that a waker may return a slot, or poll or drop an acquire, of the same pool within wake. ([#14](https://github.com/base-rs/base-buffer/pull/14))
+
 ## v0.4.0
 
 **Breaking changes**
