@@ -44,6 +44,10 @@ The [design](design/buffers.md) records the requirements, decisions and safety r
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.4.1
+
+- Wake a pool's waiters after releasing their list, so that a waker may return a slot, or poll or drop an acquire, of the same pool within wake. ([#14](https://github.com/base-rs/base-buffer/pull/14))
+
 ### v0.4.0
 
 **Breaking changes**
@@ -70,16 +74,6 @@ See [releases.md](releases.md) for the full release history.
 - Replace SharedBytesList with BufferList, an ordered list that keeps a writer's own data as ranges anywhere among shared buffers, and rename SharedBytes to SharedBuffer. ([#9](https://github.com/base-rs/base-buffer/pull/9))
 - Record the accepted buffer model, with segments framed in their headroom, a list keeping the writer's own data as ranges, room declared from below and base-buffer as the bottom crate, and the measurements that settled it. ([#8](https://github.com/base-rs/base-buffer/pull/8))
 - Record the future direction of pooled storage that is shared and returned to its pool. ([#6](https://github.com/base-rs/base-buffer/pull/6))
-
-### v0.2.0
-
-**Breaking changes**
-
-- requires base-scheduler 0.7, whose buffer types base-buffer uses and exposes, such as `HeapBufferPool` in `StreamBuffer::with_pool`, so a crate using both moves to base-scheduler 0.7 with it. ([#4](https://github.com/base-rs/base-buffer/pull/4))
-
-**Changes**
-
-- Shrink grown storage lazily, adopt owned vectors, lend to one buffer reused for every read, and share fenced data from a shared borrow, on base-scheduler 0.7. ([#4](https://github.com/base-rs/base-buffer/pull/4))
 
 <!-- bake-readme:releases:end -->
 
