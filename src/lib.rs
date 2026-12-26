@@ -73,7 +73,7 @@ mod storage;
 mod stream_buffer;
 mod vector;
 
-pub use buffer_list::{BufferList, BufferListIter, Held};
+pub use buffer_list::{BufferList, BufferListIter};
 pub use buffer_pool_options::{BufferPoolOptions, BufferPoolOptionsError};
 pub use buffer_slice::BufferSlice;
 pub use io_buf::IoBuf;

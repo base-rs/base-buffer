@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_buffer::{BufferList, Held, SharedBuffer, StreamBuffer};
+use base_buffer::{BufferList, SharedBuffer, StreamBuffer};
 use base_buffer::{IoBufSequence, SlotPool};
 #[cfg(feature = "std")]
 use std::io::IoSlice;
@@ -459,88 +459,6 @@ fn truncating_keeps_the_front_across_segments() {
 }
 
 #[test]
-fn held_bytes_are_written_in_place_wherever_they_lie() {
-    let mut list = BufferList::new();
-    list.extend(b"a");
-    let before = list.hold(2);
-    list.push(SharedBuffer::from_static(b"XYZ"));
-    let between = list.hold(3);
-    list.push(SharedBuffer::from_static(b"UV"));
-    let after = list.hold(1);
-    // Small given data is copied after it, in order.
-    list.give(SharedBuffer::from_static(b"small"));
-    assert_eq!((before.size(), between.size(), after.size()), (2, 3, 1));
-    assert_eq!(list.held_mut(before), [0, 0]);
-    list.held_mut(before).copy_from_slice(b"BB");
-    list.held_mut(between).copy_from_slice(b"CCC");
-    list.held_mut(after).copy_from_slice(b"D");
-    assert_eq!(
-        segments(&list),
-        [&b"aBB"[..], b"XYZ", b"CCC", b"UV", b"Dsmall"]
-    );
-    // Consuming the data before it leaves it found; consuming it does not.
-    list.advance(1);
-    list.held_mut(before)[0] = b'b';
-    assert_eq!(list.front(), Some(&b"bB"[..]));
-    list.advance(1);
-    assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(before).len())).is_err());
-    list.advance(1 + 3);
-    list.held_mut(between).copy_from_slice(b"ccc");
-    assert_eq!(list.take_front(1).as_deref(), Some(&b"c"[..]));
-    assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(between).len())).is_err());
-    list.held_mut(after)[0] = b'd';
-    assert_eq!(segments(&list).concat(), b"ccUVdsmall");
-    // Truncated away, it is no longer found.
-    let held = list.hold(4);
-    list.truncate(list.len() - 4);
-    assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(held).len())).is_err());
-    assert_eq!(segments(&list).concat(), b"ccUVdsmall");
-    // Cleared, nor is any.
-    list.clear();
-    assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(after).len())).is_err());
-    // Nor one of another list.
-    let mut other = BufferList::new();
-    let foreign = other.hold(2);
-    let mut list = BufferList::new();
-    assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(foreign).len())).is_err());
-}
-
-#[test]
-fn settling_or_gathering_moves_held_bytes_before_shared_data_out() {
-    // The own storage reached: held bytes after the last shared segment
-    // stay found, and those before it are moved out.
-    let mut list = BufferList::new();
-    let before = list.hold(1);
-    list.push(SharedBuffer::from_static(b"XYZ"));
-    let between = list.hold(1);
-    list.push(SharedBuffer::from_static(b"UV"));
-    let after = list.hold(1);
-    list.own_mut().extend(b"!");
-    for held in [before, between] {
-        assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(held).len())).is_err());
-    }
-    list.held_mut(after)[0] = b'a';
-    assert_eq!(segments(&list).concat(), b"\0XYZ\0UVa!");
-    // Made one slice with all the own data before the shared data, the own
-    // data stays in place, and its held bytes found.
-    let mut list = BufferList::new();
-    let front = list.hold(2);
-    list.push(SharedBuffer::from_static(b"XYZ"));
-    list.make_contiguous();
-    list.held_mut(front).copy_from_slice(b"ok");
-    assert_eq!(list.front(), Some(&b"okXYZ"[..]));
-    // With own data after a shared segment, every held byte moves.
-    let mut list = BufferList::new();
-    let front = list.hold(1);
-    list.push(SharedBuffer::from_static(b"XYZ"));
-    let back = list.hold(1);
-    list.make_contiguous();
-    for held in [front, back] {
-        assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(held).len())).is_err());
-    }
-}
-
-#[test]
 fn every_way_of_adding_and_consuming_keeps_the_order() {
     // Random operations, checked against the bytes they should leave.
     let block = SharedBuffer::from((0..8192).map(|index| index as u8).collect::<Vec<u8>>());
@@ -554,12 +472,8 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
     for _ in 0..300 {
         let mut list = BufferList::new();
         let mut model: Vec<u8> = Vec::new();
-        // The bytes held, where they start counted from the model's first
-        // byte ever, and whether they must still be found.
-        let mut holds: Vec<(Held, usize, bool)> = Vec::new();
-        let mut consumed = 0;
         for _ in 0..50 {
-            match next(12) {
+            match next(11) {
                 0 | 1 => {
                     let bytes: Vec<u8> = (0..1 + next(12)).map(|_| next(256) as u8).collect();
                     list.extend(&bytes);
@@ -585,7 +499,6 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
                     let n = next(model.len() + 1);
                     list.advance(n);
                     model.drain(..n);
-                    consumed += n;
                 }
                 5 => {
                     let limit = next(model.len() + 2);
@@ -594,7 +507,6 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
                             assert!(!piece.is_empty() && piece.len() <= limit);
                             assert_eq!(piece[..], model[..piece.len()]);
                             model.drain(..piece.len());
-                            consumed += piece.len();
                         }
                         None => assert!(limit == 0 || model.is_empty()),
                     }
@@ -603,7 +515,6 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
                     let bytes = [next(256) as u8; 3];
                     list.own_mut().extend(&bytes);
                     model.extend(bytes);
-                    holds.iter_mut().for_each(|hold| hold.2 = false);
                 }
                 7 => {
                     let room = list.spare_up_to(5);
@@ -614,44 +525,15 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
                 }
                 8 => {
                     assert_eq!(list.make_contiguous(), &model[..]);
-                    holds.iter_mut().for_each(|hold| hold.2 = false);
                 }
                 9 => {
                     let length = next(model.len() + 2);
                     list.truncate(length);
                     model.truncate(length);
-                    // Truncated away, its place is written again later.
-                    holds.retain(|&(held, start, _)| start + held.size() <= consumed + model.len());
-                }
-                10 => {
-                    let held = list.hold(1 + next(4));
-                    holds.push((held, consumed + model.len(), true));
-                    model.extend(std::iter::repeat_n(0, held.size()));
                 }
                 _ => {
                     list.clear();
-                    consumed += model.len();
                     model.clear();
-                    holds.clear();
-                }
-            }
-            // Held bytes are found while they are own data, and are then
-            // the bytes in their place.
-            for &(held, start, sure) in &holds {
-                let found = catch_unwind(AssertUnwindSafe(|| list.held_mut(held).to_vec()));
-                if start < consumed {
-                    assert!(found.is_err());
-                    continue;
-                }
-                let at = start - consumed;
-                match found {
-                    Ok(bytes) => {
-                        assert_eq!(bytes, model[at..at + held.size()]);
-                        let byte = next(256) as u8;
-                        list.held_mut(held).fill(byte);
-                        model[at..at + held.size()].fill(byte);
-                    }
-                    Err(_) => assert!(!sure),
                 }
             }
             assert_eq!(list.len(), model.len());

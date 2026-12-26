@@ -769,6 +769,51 @@ Decided by the user on 2026-12-26: "W1 is okay". `From<OwnedBuffer> for SharedBu
 
 Decided by the user on 2026-12-26: "Yes, sure". A frame header whose length is known only after its payload is written is held as 9 bytes of the output list's own data and filled in once the length is known, as the `h2` crate does. `BufferList` gains `hold(size) -> Held` and `held_mut(Held) -> &mut [u8]`. `Held` is `Copy`, a position counted from the list's first own byte and a size, so the list counts the own bytes it removes from its front, and `held_mut` panics when the held bytes are no longer its own data. A header held for a payload that never came is removed with `BufferList::truncate`, so there is no `release`. Headroom is used only where a payload's segment already has room. Counted as above, a frame of a 4 KiB shared payload held, given and filled took 333 instructions, and of a copied 100-byte payload 293, against 451 and 604 for base-http-h2's stand-in, which staged the payload in a second list.
 
+Superseded on 2026-12-27 by [writing each frame's header first](#no-held-headers-http2-writes-each-frames-header-first): `hold`, `held_mut` and `Held` are removed.
+
+### No held headers: HTTP/2 writes each frame's header first
+
+Decided by the user on 2026-12-27, on an evaluation of HTTP/2's DATA write path, when asked whether to remove held headers: "If you think so, I'm fine with it." `BufferList::hold`, `held_mut` and `Held` are removed before 0.5.0. They were never released; 0.4.1 does not have them. HTTP/2 writes each DATA frame's header once the frame's size is known, then its payload, and never holds a header. This supersedes the [held headers](#http2-headers-held-in-the-lists-own-data) of 2026-12-26, the simplification's third decision, and with them the list's count of the own bytes removed from its front, which placed held bytes.
+
+Why:
+
+- **Implementations that send payloads without copying them know a frame's size before its header.** Envoy, through oghttp2's `OnReadyToSendDataForStream`, which returns a length and whether the stream ends, then `SendDataFrame` with the header and that length; nghttp2's copy-free path, `NGHTTP2_DATA_FLAG_NO_COPY`, whose read callback returns a length before `send_data_callback` is given the header; and the `h2` crate, which writes the header into its write buffer once it has split the payload at the frame's limit, and chains the payload after it. None of them fills a header in afterwards.
+- **Held headers suit implementations that copy every payload into one flat buffer.** nghttp2's default path reads the payload into one frame buffer for the session and packs the header into 10 bytes of headroom in front of it; h2o reserves 9 bytes in its shared write buffer and fills them after the payload; Go's `x/net` fills a placeholder in its framer's buffer. Each copies the payload at least once.
+- **Base's list already has both kinds' strengths.** Headers are own data next to the previous frame's bytes, shared payloads are iovecs of their own, and many frames go in one `writev`, with no allocation a frame, where Envoy allocates at least one, for the header, and no `writev` a frame, where `h2` makes one for each large frame, since it chains only one DATA frame a flush. Knowing the size first was the missing piece.
+- **Nothing else holds bytes.** No other Base crate calls `hold`: HTTP/1 does not, and neither does WebSocket.
+- **Reading in place after a held header was slower for bodies that lend.** With held bytes kept writable after a lending read, as the `simplify-held` branch made them, a whole frame of a body that gives a chunk and then lends cost 1,351 instructions read in place, and allocated once a frame, against 1,038 staged in the stream's own list and moved after a header written first.
+
+The evaluation, at `/tmp/opencode/h2-data/report.md`, counted whole frames through base-http-h2's `Connection` with `perf stat -e instructions:u`, writing every 16 frames as the driver does, instructions a frame:
+
+| Body | Size | Today, staged, header held | Size first, read in place | Staged, moved after the header | Size first, one stream lookup |
+| --- | --- | --- | --- | --- | --- |
+| Appending | 256 B | 863 | 701 | 822 | 382 |
+| Appending | 4 KiB and 16 KiB | 971 | 818 | 863 | 500 |
+| Giving, then lending | 256 B | 919 | 749 | 880 | 429 |
+| Giving, then lending | 4 KiB and 16 KiB | 1,123 | 1,162 or 1,272 | 1,038 | 843 |
+| Reading into the own room | 4 KiB | 1,918, an allocation | 896 | 1,828, an allocation | 575 |
+| Reading into the own room | 16 KiB | 2,895, 0.94 allocations | 1,472 | 2,799, 0.94 allocations | 1,151 |
+
+A body that lends is staged and moved; read in place, it costs 1,272 and an allocation a frame, or 1,162 and none with a settle that shares in place. Looking the stream up once a frame rather than four times saves about 320 instructions, more than any buffer option. End to end against h2load, the server pinned to one core on aiko, medians of three runs, 13-byte responses went from 794,000 requests a second and 15,727 instructions a request to 821,000 and 15,136 with both paths and one lookup, and 64 KiB responses from 120,300 and 27,785 to 121,600 and 26,098. hyper 1.12 with `h2` 0.4.21 served 538,000 and 98,600; nghttpd 1.71 1,441,000 and 163,100, a gap its profiles place in the driver's machinery rather than in DATA framing.
+
+The write path itself, a body that says what it has ready, a connection that writes the header and then reads exactly that, and `BufferList::append_from` to move staged data after a header, are base-http's and base-buffer's interface changes, each to be decided on its own.
+
+Counted with this crate's probes against `simplify`'s `9bea0cd`, no row of the [counts table](buffers.md#measurements) rose. An HTTP/2 frame with its header written first, then the payload given, and sent, costs 262 instructions for 4 KiB and 226 for 100 bytes, against 317 and 276 held and filled; written first on `9bea0cd`, it costs 264 and 227, so writing first saves 53 and 49, and the counter's removal 2 and 1. Without the counter the list is 248 bytes, and every path that removes own data from its front stores one word fewer: a header and a shared payload pushed and sent cost 256 instructions against 258, a small piece given 193 against 194, own data alone 165 against 166, a header and a shared payload pushed and cleared out of line 122 against 126, and a 16 KiB vector or block given and sent 204 against 208. In base-http's WebSocket fan-out, at its `813001a7`, instructions a recipient:
+
+| Fan-out | `9bea0cd` | Now |
+| --- | --- | --- |
+| `shared`, 16 KiB to 16 | 281.06 | 276.94 |
+| `adopted` and `assembled`, 16 KiB to 16 | 280.69 | 276.56 |
+| `shared`, `adopted` and `assembled`, 16 KiB to 256 | 277.3 | 273.3 |
+| `shared`, 2,049 bytes to 1 | 341 | 335 |
+| `built`, 16 KiB to 16 | 280.69 | 276.56 |
+| `shared`, 16 bytes to 1 | 301 | 295 |
+| `shared`, 1 KiB to 1 | 365 | 359 |
+
+The targets of [sharing a pool slot](#sharing-a-pool-slot-no-slower-than-step-3s-lease) and of the [fan-out](#fan-out-no-slower-than-main) still hold: the counts table's rows for the pool and the handles are unchanged, and the fan-out fell. base-scheduler's `HeapBufferPool` rows were not counted again, since nothing they run changed.
+
+The branch `simplify-held`, which kept held bytes writable after `own_mut` moved them, at its `d5caa6d`, is not shipped, and stays as it is. Its settle, which takes the own data it moves as one piece and walks only the queue's back, is a candidate for a later change of its own, internal and not breaking: `own_mut` on a list keeping messages queued cost 843 instructions a message at 256 queued, against 5,377, and 843 against 19,201 at 1,024. WebSocket writers that keep messages queued gain from it whether or not held bytes exist.
+
 ### Loans: `lend(limit)`, `restore`, `lend_to` and `restore_from`
 
 Decided by the user on 2026-12-26: "Sure". `lend(limit)` replaces `lend_up_to` and the `lend` without a limit. `restore`, `lend_to` and `restore_from` stay, and `take_loan` and `From<OwnedBuffer> for StreamBuffer` are removed. The WebSocket session already lends with `lend_to`, `restore_from` and `clear` alone, 3,110 fallback runs in its suite, all restored in place. This partly reverses 2026-12-18's "minimal pair" in the [buffers design](buffers.md#a-buffer-over-a-loan), `From<StreamBufferLoan> for StreamBuffer` and `take_loan`; the conversion may return if tunnels need a stream buffer over an arbitrary `OwnedBuffer`.

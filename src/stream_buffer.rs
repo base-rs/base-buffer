@@ -412,22 +412,6 @@ impl StreamBuffer {
         self.initialized = self.initialized.max(self.tail);
     }
 
-    // Add `length` zeroed bytes after the data.
-    #[inline]
-    pub(crate) fn extend_zeroed(&mut self, length: usize) {
-        self.offered = self.tail;
-        if self.end - self.tail < length {
-            self.make_room(length);
-        }
-        // SAFETY: there is room for the bytes after the data, which nothing
-        // shares or borrows.
-        unsafe {
-            core::ptr::write_bytes(self.base().add(self.tail).as_ptr(), 0, length);
-        }
-        self.tail += length;
-        self.initialized = self.initialized.max(self.tail);
-    }
-
     /// Add the bytes of `data` after the data, taking the vector itself as the
     /// buffer's storage, without a copy, when the buffer has no data: a
     /// decoder given each received chunk owned reads it in place. Otherwise

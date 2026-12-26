@@ -36,10 +36,7 @@ use crate::stream_buffer::{KEPT_LIMIT, SHRINK_AFTER};
 /// [`give`](Self::give), since a segment of its own costs more to keep and to
 /// write than the copy, and small pieces given one after another then gather
 /// in one region; [`push`](Self::push) gives a segment without a copy
-/// whatever its size. A writer that learns a header's content only after
-/// writing what follows it, as a frame's length, holds room for it with
-/// [`hold`](Self::hold) and writes it in place later with
-/// [`held_mut`](Self::held_mut).
+/// whatever its size.
 ///
 /// A consumer takes the data a segment at a time, with
 /// [`front`](Self::front) and [`advance`](Self::advance), sends every segment
@@ -75,28 +72,6 @@ pub struct BufferList {
     // What comes after the first shared segment, but for the own data after
     // the last shared segment; empty when nothing does.
     rest: Option<Box<Rest>>,
-    // The own data removed from its front since the list was made, wrapping,
-    // so that a `Held` position less this is where its bytes lie in the own
-    // data.
-    consumed: usize,
-}
-
-/// Bytes of a [`BufferList`]'s own data that [`hold`](BufferList::hold)
-/// reserved, to be written in place with
-/// [`held_mut`](BufferList::held_mut) once their content is known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Held {
-    // Where the bytes start, counted from the list's first own byte.
-    position: usize,
-    size: usize,
-}
-
-impl Held {
-    /// The number of bytes held.
-    #[inline]
-    pub fn size(&self) -> usize {
-        self.size
-    }
 }
 
 // The segments after the first shared one, in order: shared segments, and
@@ -209,7 +184,6 @@ impl BufferList {
             front: 0,
             shared: 0,
             rest: None,
-            consumed: 0,
         }
     }
 
@@ -319,54 +293,6 @@ impl BufferList {
         self.own.extend(bytes);
     }
 
-    /// Add `size` zeroed bytes of own data after the data, and return where
-    /// they are, for a header whose content is known only once what follows
-    /// it is written, such as a frame's length: write it in place with
-    /// [`held_mut`](Self::held_mut). Data given or read after it follows it,
-    /// in order. A held header nothing followed is removed with
-    /// [`truncate`](Self::truncate).
-    ///
-    /// ```rust
-    /// use base_buffer::{BufferList, SharedBuffer};
-    ///
-    /// let mut list = BufferList::new();
-    /// let header = list.hold(2);
-    /// let before = list.len();
-    /// list.give(SharedBuffer::from_static(&[7; 4096]));
-    /// let length = (list.len() - before) as u16;
-    /// list.held_mut(header).copy_from_slice(&length.to_be_bytes());
-    /// assert_eq!(list.front(), Some(&[0x10, 0x00][..]));
-    /// ```
-    #[inline]
-    pub fn hold(&mut self, size: usize) -> Held {
-        let position = self.consumed.wrapping_add(self.own.len());
-        self.own.extend_zeroed(size);
-        Held { position, size }
-    }
-
-    /// The bytes `held` reserved, writable in place, wherever they now lie in
-    /// the order, before, between or after shared segments.
-    ///
-    /// Bytes [`truncate`](Self::truncate) dropped are found again once own
-    /// data is written in their place, as that data.
-    ///
-    /// # Panics
-    ///
-    /// When they are no longer own data of this list: consumed, dropped, or
-    /// moved out by [`own_mut`](Self::own_mut) or
-    /// [`make_contiguous`](Self::make_contiguous). A [`Held`] does not know
-    /// its list: used with another, it reaches that list's own data at the
-    /// same place.
-    #[inline]
-    pub fn held_mut(&mut self, held: Held) -> &mut [u8] {
-        let start = held.position.wrapping_sub(self.consumed);
-        assert!(
-            start <= self.own.len() && held.size <= self.own.len() - start,
-            "held bytes no longer in the list's own data"
-        );
-        &mut self.own.data_mut()[start..start + held.size]
-    }
-
     /// The own storage's room after the data, at most `limit` bytes, for a
     /// read from a source or a producer to fill; mark what it wrote with
     /// [`filled`](Self::filled).
@@ -388,12 +314,11 @@ impl BufferList {
     /// The own storage, for reads that lend its room or read through a
     /// closure; its data comes after every shared segment, any own data
     /// before or between them moving into the list as segments of their own
-    /// first, shared or copied as [`StreamBuffer::take_front`] decides, and
-    /// bytes held among them no longer found. Only
+    /// first, shared or copied as [`StreamBuffer::take_front`] decides. Only
     /// add data through it: its `advance`, `take_front`, `truncate`,
     /// `data_mut` or `clear` would consume or change data from the middle of
-    /// the list while shared data precedes it, and held bytes would no longer
-    /// be found, so consume through the list's own methods.
+    /// the list while shared data precedes it, so consume through the list's
+    /// own methods.
     #[inline]
     pub fn own_mut(&mut self) -> &mut StreamBuffer {
         if self.front != 0 || self.rest.as_ref().is_some_and(|rest| rest.own != 0) {
@@ -408,12 +333,10 @@ impl BufferList {
     #[cold]
     fn settle(&mut self) {
         let front = (self.front != 0).then(|| self.own.take_front(self.front));
-        self.consumed = self.consumed.wrapping_add(self.front);
         let rest = self.rest.get_or_insert_with(Box::default);
         for entry in &mut rest.entries {
             if let Entry::Own { length, .. } = *entry {
                 let piece = self.own.take_front(length);
-                self.consumed = self.consumed.wrapping_add(length);
                 self.shared += piece.len();
                 *entry = Entry::Shared(piece);
             }
@@ -463,9 +386,7 @@ impl BufferList {
     /// after copying the shared segments into the own storage among it, as
     /// `VecDeque::make_contiguous` makes its elements one slice. The own
     /// storage keeps its provider and grows as reads would, and returns grown
-    /// storage to the read size once it is no longer needed. Held bytes are
-    /// found afterwards only when all the own data came before the shared
-    /// segments.
+    /// storage to the read size once it is no longer needed.
     pub fn make_contiguous(&mut self) -> &mut [u8] {
         if self.first.is_some() {
             self.gather();
@@ -495,7 +416,6 @@ impl BufferList {
         } else {
             let own = self.own.data().to_vec();
             self.own.advance(own.len());
-            self.consumed = self.consumed.wrapping_add(own.len());
             self.own.extend(&own[..front]);
             (own, front)
         };
@@ -606,17 +526,10 @@ impl BufferList {
     #[inline]
     pub fn advance(&mut self, n: usize) {
         if self.first.is_none() {
-            self.advance_own(n);
+            self.own.advance(n);
         } else {
             self.advance_shared(n);
         }
-    }
-
-    // Drop `n` bytes from the own data's front.
-    #[inline]
-    fn advance_own(&mut self, n: usize) {
-        self.own.advance(n);
-        self.consumed = self.consumed.wrapping_add(n);
     }
 
     // Advance across shared segments.
@@ -624,20 +537,20 @@ impl BufferList {
         assert!(n <= self.len(), "advancing past the data");
         if n == self.len() {
             // All of it, as a write that took everything does.
-            self.advance_own(self.own.len());
+            self.own.advance(self.own.len());
             self.drop_shared();
             return;
         }
         while n > 0 {
             if self.front != 0 {
                 let from_front = n.min(self.front);
-                self.advance_own(from_front);
+                self.own.advance(from_front);
                 self.front -= from_front;
                 n -= from_front;
                 continue;
             }
             let Some(first) = &mut self.first else {
-                self.advance_own(n);
+                self.own.advance(n);
                 return;
             };
             if n < first.len() {
@@ -713,7 +626,6 @@ impl BufferList {
                 None => usize::MAX,
                 Some(_) => self.front,
             }));
-            self.consumed = self.consumed.wrapping_add(piece.len());
             if self.first.is_some() {
                 self.front -= piece.len();
             }
@@ -740,14 +652,12 @@ impl BufferList {
         if self.first.is_some() {
             self.drop_shared();
         }
-        self.consumed = self.consumed.wrapping_add(self.own.len());
         self.own.clear();
     }
 
     /// Keep only the first `length` bytes of the data, across segments,
     /// dropping the rest from the back; no effect when `length` is not
-    /// shorter than the data. A writer that held a header and added nothing
-    /// after it removes it so.
+    /// shorter than the data.
     #[inline]
     pub fn truncate(&mut self, length: usize) {
         if length >= self.len() {
