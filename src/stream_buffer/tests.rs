@@ -422,6 +422,7 @@ fn pooled_loans_take_the_lease_and_give_it_back() {
     // copied.
     let shared = buffer.take_front(usize::MAX);
     assert_eq!(shared.len(), 12);
+    assert!(!shares(&buffer, &shared));
     drop((piece, shared));
     // A dropped loan leaves the data in the slot, and the room returns.
     read(&mut buffer, b"ab");
