@@ -5,17 +5,22 @@ use crate::{BufferLease, BufferPoolOptions, BufferPoolOptionsError};
 use alloc::{boxed::Box, sync::Arc, vec};
 use core::{
     cell::UnsafeCell,
+    future::poll_fn,
+    pin::pin,
     ptr::NonNull,
     sync::atomic::{AtomicUsize, Ordering},
+    task::Poll,
 };
-use event_listener::Event;
+use waiters::{Waiter, Waiters};
+
+mod waiters;
 
 /// A bounded, shareable collection of stable initialized slots in one contiguous slab. Construction reserves all payload storage; acquiring, splitting, sharing, slicing, and returning leases allocate no payload or reference-count wrappers.
 ///
 /// Clones share the same slots. A pool may be shared across connections and file pipelines; exhaustion waits, with [`acquire`](Self::acquire), instead of growing the pool, and retained views count against capacity. base-scheduler's `HeapBufferPool` wraps it to wait with cancellation.
 #[derive(Clone)]
 ///
-/// Leases and shared leases are returned in task context, never in an interrupt handler, in every build: returning a slot may wake a waiter, which runs its waker, arbitrary executor code. A handler records what completed, such as the descriptors done, and a polled task drops the leases, as Linux's NAPI does. Without `std`, the list of waiters is `event-listener`'s spinlock and the waiters' transitions spin on `CHANGING`, so a holder preempted between tasks can make another spin while it registers, removes or notifies a waiter, which includes running the notified waiters' wakers; with `std`, the list is behind a `Mutex`. A woken waker must only schedule its task: within `wake`, it must not return a slot of the same pool, or poll or drop a pending `acquire` of that pool, since the pool wakes waiters while holding their list, and any of these would take it again and never return.
+/// Leases and shared leases are returned in task context, never in an interrupt handler, in every build: returning a slot may wake a waiter, which runs its waker, arbitrary executor code. A handler records what completed, such as the descriptors done, and a polled task drops the leases, as Linux's NAPI does. Without `std`, the list of waiters is behind a spinlock and the waiters' transitions spin on `CHANGING`, so a holder preempted between tasks can make another spin while it registers, removes or notifies a waiter, over a few instructions; with `std`, the list is behind a `Mutex`. The pool wakes a waiter after releasing the list, and clones and drops wakers outside it, so a waker may return a slot of the same pool, or poll or drop a pending `acquire` of it, within `wake`.
 pub struct SlotPool(pub(crate) Arc<Pool>);
 
 pub(crate) struct Slot {
@@ -58,7 +63,8 @@ pub(crate) struct Slab {
     stride: usize,
     // One bit per stable slot; the final word never advertises unused indices.
     pub(crate) free: Box<[AtomicUsize]>,
-    returned: Event,
+    // The acquisitions waiting for a returned slot.
+    waiters: Waiters,
     pub(crate) size: usize,
     alignment: usize,
 }
@@ -88,8 +94,6 @@ impl SlotPool {
         let offset = (bytes.as_ptr() as usize).wrapping_neg() & (alignment - 1);
         // SAFETY: UnsafeCell<u8> has exactly u8's layout and drop behavior. The allocation remains owned, initialized, and fixed in size; references are created only for individually owned slots.
         let bytes = unsafe { Box::from_raw(Box::into_raw(bytes) as *mut [UnsafeCell<u8>]) };
-        let returned = Event::new();
-        returned.notify(0);
         let free = (0..buffer_count.div_ceil(WIDTH))
             .map(|word| {
                 let bits = (buffer_count - word * WIDTH).min(WIDTH);
@@ -106,7 +110,7 @@ impl SlotPool {
             offset,
             stride,
             free,
-            returned,
+            waiters: Waiters::new(),
             size: buffer_size,
             alignment,
         });
@@ -173,13 +177,22 @@ impl SlotPool {
             return lease;
         }
         let _waiting = Waiting::new(&self.0);
-        loop {
-            event_listener::listener!(self.0.slab.returned => listener);
-            if let Some(lease) = self.try_acquire() {
-                return lease;
+        let mut waiter = pin!(Waiter::new(&self.0.slab.waiters));
+        poll_fn(|context| {
+            loop {
+                // Join the list, or learn of a return, then look for a slot:
+                // one returned before this joined is found here, and one
+                // returned after notifies.
+                let notified = waiter.as_mut().wait(context);
+                if let Some(lease) = self.try_acquire() {
+                    return Poll::Ready(lease);
+                }
+                if !notified {
+                    return Poll::Pending;
+                }
             }
-            listener.await;
-        }
+        })
+        .await
     }
 }
 
@@ -323,7 +336,7 @@ impl Slab {
         }
         // Do not access `slab` or `word` after publication without a separate owner.
         if let Some(slab) = notification {
-            slab.returned.notify_additional(1);
+            slab.waiters.notify_one();
         }
     }
 

@@ -301,3 +301,197 @@ fn a_notified_waiter_dropped_passes_the_slot_on() {
     assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
     assert_eq!(flags(&pool), [false]);
 }
+
+// Run `scenario` on its own thread and fail if it has not finished within a
+// minute, so that a pool that hangs fails the test rather than the run.
+fn finishes<T: Send + 'static>(scenario: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || sender.send(scenario()).unwrap());
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the scenario hung")
+}
+
+// A waker that runs executor code within `wake`, as an executor polling
+// inline or dropping a cancelled task does.
+struct Runs(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl std::task::Wake for Runs {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(code) = self.0.lock().unwrap().take() {
+            code();
+        }
+    }
+}
+
+fn running(code: impl FnOnce() + Send + 'static) -> (Arc<Runs>, std::task::Waker) {
+    let runs = Arc::new(Runs(Mutex::new(Some(Box::new(code)))));
+    (runs.clone(), std::task::Waker::from(runs))
+}
+
+type Pending = core::pin::Pin<Box<dyn Future<Output = BufferLease> + Send>>;
+
+// An acquisition of `pool`, owning a handle to it, polled once through
+// `waker`.
+fn pending(pool: &SlotPool, waker: &std::task::Waker) -> Pending {
+    let pool = pool.clone();
+    let mut waiting: Pending = Box::pin(async move { pool.acquire().await });
+    let mut context = core::task::Context::from_waker(waker);
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    waiting
+}
+
+// The pool wakes a waiter after leaving the list of waiters, so the waker
+// can return a slot of the same pool within `wake`, which notifies again.
+#[test]
+fn a_waker_can_return_a_slot_of_the_same_pool() {
+    let returned = finishes(|| {
+        let pool = &SlotPool::new(2, 8).unwrap();
+        let first = pool.try_acquire().unwrap();
+        let second = pool.try_acquire().unwrap();
+        let (_, waker) = running(move || drop(second));
+        let woken = pending(pool, &waker);
+        let other = pending(pool, std::task::Waker::noop());
+        drop(first);
+        // Both slots are free again, and each waiter takes one.
+        let leases = (block_on(woken), block_on(other));
+        drop(leases);
+        pool.try_acquire().is_some()
+    });
+    assert!(returned);
+}
+
+// The waker can poll its own pending acquisition to completion within
+// `wake`, as an executor running the task inline does.
+#[test]
+fn a_waker_can_complete_a_pending_acquire_of_the_same_pool() {
+    let acquired = finishes(|| {
+        let pool = &SlotPool::new(1, 8).unwrap();
+        let held = pool.try_acquire().unwrap();
+        let slot: Arc<Mutex<Option<Pending>>> = Arc::default();
+        let lease: Arc<Mutex<Option<BufferLease>>> = Arc::default();
+        let (_, waker) = running({
+            let (slot, lease) = (slot.clone(), lease.clone());
+            move || {
+                let mut waiting = slot.lock().unwrap().take().unwrap();
+                let mut context = core::task::Context::from_waker(std::task::Waker::noop());
+                let core::task::Poll::Ready(acquired) = waiting.as_mut().poll(&mut context) else {
+                    panic!("the woken acquisition is still pending");
+                };
+                *lease.lock().unwrap() = Some(acquired);
+            }
+        });
+        *slot.lock().unwrap() = Some(pending(pool, &waker));
+        drop(held);
+        let acquired = lease.lock().unwrap().take();
+        acquired.is_some()
+    });
+    assert!(acquired);
+}
+
+// The waker can drop another task's pending acquisition within `wake`, as
+// an executor does when the wake releases the last reference to a cancelled
+// task.
+#[test]
+fn a_waker_can_drop_a_pending_acquire_of_the_same_pool() {
+    let returned = finishes(|| {
+        let pool = &SlotPool::new(1, 8).unwrap();
+        let held = pool.try_acquire().unwrap();
+        let slot: Arc<Mutex<Option<Pending>>> = Arc::default();
+        let (_, waker) = running({
+            let slot = slot.clone();
+            move || drop(slot.lock().unwrap().take())
+        });
+        let woken = pending(pool, &waker);
+        *slot.lock().unwrap() = Some(pending(pool, std::task::Waker::noop()));
+        drop(held);
+        let lease = block_on(woken);
+        drop(lease);
+        pool.try_acquire().is_some()
+    });
+    assert!(returned);
+}
+
+// A notified waiter that finds its slot taken by another, which acquired
+// without waiting, joins the list again, and the next return wakes it.
+#[test]
+fn a_notified_waiter_finding_its_slot_taken_waits_again() {
+    let pool = SlotPool::new(1, 8).unwrap();
+    let lease = pool.try_acquire().unwrap();
+    let woken = Arc::new(AtomicUsize::new(0));
+    let (_, waker) = running({
+        let woken = woken.clone();
+        move || {
+            woken.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut waiting = pending(&pool, &waker);
+    drop(lease);
+    let taken = pool.try_acquire().unwrap();
+    let (_, again) = running({
+        let woken = woken.clone();
+        move || {
+            woken.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut context = core::task::Context::from_waker(&again);
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    assert_eq!(flags(&pool), [true]);
+    drop(taken);
+    assert_eq!(woken.load(Ordering::Relaxed), 2);
+    let core::task::Poll::Ready(lease) = waiting.as_mut().poll(&mut context) else {
+        panic!("the woken waiter found no slot");
+    };
+    assert_eq!(lease.as_ref(), [0; 8]);
+    drop(waiting);
+    assert_eq!(flags(&pool), [false]);
+}
+
+// The futures `acquire` returns are `Send` and `Sync`, as they were with
+// `event-listener`.
+#[test]
+fn acquiring_is_send_and_sync() {
+    fn send_and_sync<T: Send + Sync>(_: &T) {}
+    let pool = SlotPool::new(1, 8).unwrap();
+    send_and_sync(&pool.acquire());
+}
+
+// A waker panicking in its drop, when a waiter re-polled through another
+// waker replaces it, leaves the list intact: the unwind drops the waiter,
+// which leaves the list once, and the waiter behind it still gets the slot.
+// The waker's drop first drops a third waiter, so stale neighbours would
+// dangle.
+#[test]
+fn a_waker_panicking_in_its_drop_leaves_the_list_intact() {
+    struct PanicsOnDrop(Mutex<Option<Pending>>);
+    // Never woken: what it tests is its drop.
+    #[allow(clippy::manual_noop_waker)]
+    impl std::task::Wake for PanicsOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            drop(self.0.lock().unwrap().take());
+            panic!("waker dropped");
+        }
+    }
+
+    let pool = SlotPool::new(1, 8).unwrap();
+    let held = pool.try_acquire().unwrap();
+    let behind = pending(&pool, std::task::Waker::noop());
+    let panicking = Arc::new(PanicsOnDrop(Mutex::new(None)));
+    let mut replaced = pending(&pool, &std::task::Waker::from(panicking.clone()));
+    *panicking.0.lock().unwrap() = Some(pending(&pool, std::task::Waker::noop()));
+    drop(panicking);
+    let mut context = core::task::Context::from_waker(std::task::Waker::noop());
+    let polled = catch_unwind(AssertUnwindSafe(|| replaced.as_mut().poll(&mut context)));
+    assert!(polled.is_err());
+    drop(replaced);
+    drop(held);
+    let lease = block_on(behind);
+    assert_eq!(lease.as_ref(), [0; 8]);
+    assert!(pool.0.slab.waiters.is_empty(), "the list kept a stale node");
+}

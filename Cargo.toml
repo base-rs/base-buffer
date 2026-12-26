@@ -14,11 +14,8 @@ include = ["/src/**", "/tests/**", "/design/buffer-model.md", "/design/buffers.m
 
 [features]
 default = ["std"]
-# What only `std` has: prepared I/O vectors, `io::Error`, and `std`'s waking.
-std = ["event-listener/std"]
-
-[dependencies]
-event-listener = { version = "5.4.2", default-features = false }
+# What only `std` has: prepared I/O vectors, `io::Error`, and a `Mutex` for the pool's waiters.
+std = []
 
 [dev-dependencies]
 futures-lite = "2.6.1"
