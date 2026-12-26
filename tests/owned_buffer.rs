@@ -342,8 +342,15 @@ fn a_stream_buffer_grows_into_any_providers_storage() {
     assert_eq!(buffer.data().len(), 200);
     drop(buffer);
     assert!(pool.try_acquire().is_some());
-    // A pool behind a reference is still named as a pool.
-    assert!(<&SlotPool as Provider>::slot_pool(&&pool).is_some());
+    // A pool behind a reference is still taken as a pool: a static one, so
+    // that the reference lives as long as the buffer may.
+    static POOL: std::sync::OnceLock<SlotPool> = std::sync::OnceLock::new();
+    let shared: &'static SlotPool = POOL.get_or_init(|| SlotPool::new(1, 256).unwrap());
+    let mut buffer = StreamBuffer::with_read_size(64).with_provider(shared);
+    buffer.extend(&[5; 100]);
+    assert!(shared.try_acquire().is_none());
+    drop(buffer);
+    assert!(shared.try_acquire().is_some());
     assert_eq!(<&SlotPool as Provider>::reserve(&&pool), Reserve::NONE);
     // A layer whose room overflows allocates nothing.
     assert!(Layer::new(Heap, 0, usize::MAX, 1).allocate(1).is_none());
@@ -451,4 +458,25 @@ fn kept_pieces_follow_the_pools_free_slots() {
     assert!(buffer.share(buffer.data(), 0).is_none());
     drop(held);
     assert!(buffer.share(buffer.data(), 0).is_some());
+}
+
+// A provider bounded below the size a block would grow to still provides
+// storage that holds the data and the room.
+#[test]
+fn a_layered_pool_provides_a_slot_that_fits() {
+    let pool = SlotPool::new(2, 4096).unwrap();
+    let mut buffer = StreamBuffer::with_read_size(16 * 1024).with_provider(Layer::new(
+        pool.clone(),
+        0,
+        0,
+        usize::MAX,
+    ));
+    buffer.extend(&[1; 4096]);
+    let piece = buffer.take_front(2048);
+    assert!(buffer.fence(0..2048));
+    // Changing fenced data moves it, to the pool's other slot.
+    buffer.data_mut()[0] = 9;
+    assert!(pool.try_acquire().is_none());
+    drop((piece, buffer));
+    assert!(pool.try_acquire().is_some());
 }

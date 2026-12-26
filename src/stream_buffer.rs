@@ -911,10 +911,16 @@ impl StreamBuffer {
                 .then(|| pool.try_acquire())
                 .flatten()
                 .map(OwnedBuffer::from),
-            // Sized as a block would be, and taken only when it holds the
-            // data and the room: the provider's word is not trusted.
+            // Sized as a block would be, or, from a provider bounded below
+            // that, just the data and the room; taken only when it holds
+            // them, since the provider's word is not trusted.
             Some(Source::Other(provider)) => provider
                 .allocate(size.max(length + room))
+                .or_else(|| {
+                    (size > length + room)
+                        .then(|| provider.allocate(length + room))
+                        .flatten()
+                })
                 .filter(|buffer| buffer.length + buffer.tailroom >= length + room)
                 .map(|mut buffer| {
                     // The window and the room after it, all initialized, as
