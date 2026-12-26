@@ -137,13 +137,22 @@ impl<P: Provider> Provider for Layer<P> {
     }
 
     /// A segment from the provider below for the payload and this layer's
-    /// room, whose window is moved on past this layer's headroom.
+    /// room, whose window is moved on past this layer's headroom; `None` for
+    /// a payload past the [unit](Reserve::unit) the layer declares, which
+    /// one of its units cannot carry, or when the provider below has no
+    /// segment with the room.
     #[inline]
     fn allocate(&self, payload: usize) -> Option<OwnedBuffer> {
-        let size = payload
-            .checked_add(self.headroom)?
-            .checked_add(self.tailroom)?;
+        if payload > self.reserve().unit {
+            return None;
+        }
+        // The unit is at most what is left after the room, so a payload
+        // within it fits beside the room, when the room itself fits.
+        let size = self.headroom.checked_add(self.tailroom)? + payload;
         let mut buffer = self.below.allocate(size)?;
+        if buffer.tailroom < size {
+            return None;
+        }
         buffer.filled(self.headroom);
         buffer.consume(self.headroom);
         Some(buffer)

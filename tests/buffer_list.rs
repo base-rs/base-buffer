@@ -121,7 +121,9 @@ fn taking_shares_or_copies_by_what_the_piece_keeps_alive() {
 
 #[test]
 fn small_parts_of_pool_slots_are_copied() {
-    let pool = SlotPool::new(1, 4096).unwrap();
+    // With a slot free, so that the rest is shared rather than copied, by
+    // the scarcity rule.
+    let pool = SlotPool::new(2, 4096).unwrap();
     let frozen = pool.try_acquire().unwrap().freeze();
     let mut list = BufferList::new();
     list.push(SharedBuffer::from(frozen.clone()));
@@ -131,7 +133,8 @@ fn small_parts_of_pool_slots_are_copied() {
     assert_eq!(rest.as_ptr(), frozen.as_ref()[10..].as_ptr());
     drop((frozen, rest));
     // The copy holds no slot.
-    assert!(pool.try_acquire().is_some());
+    let both = (pool.try_acquire(), pool.try_acquire());
+    assert!(both.0.is_some() && both.1.is_some());
     assert_eq!(small, [0; 10]);
 }
 

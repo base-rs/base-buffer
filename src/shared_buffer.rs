@@ -128,32 +128,21 @@ impl SharedBuffer {
     // Whether these bytes may be kept beyond the call that has them, sharing
     // their storage: abundant storage by its size, when they keep at most
     // about twice their length of it alive, bounded storage by its size too,
-    // while its provider has storage free, and scarce storage never.
+    // while its provider has storage free, and scarce storage never. A
+    // block's capacity is rounded up to a multiple of its header's 8 bytes,
+    // so a piece of up to 7 bytes copied into a block of its own is not half
+    // of it; a piece that is all of its storage but that rounding counts as
+    // all of it, so that it moves on without another copy.
     #[inline]
     pub(crate) fn keeps(&self) -> bool {
         match &self.owner {
+            Owner::Block(block) => bounded(self.length, block.capacity()),
             Owner::Slot(slot) => slot.keeps() && bounded(self.length, slot.capacity()),
-            _ => self.is_bounded(),
-        }
-    }
-
-    // Whether these bytes keep at most about twice their length of storage
-    // alive: always, unless they are part of a heap block or pool slot of
-    // more than twice their length. A block's capacity is rounded up to a
-    // multiple of its header's 8 bytes, so a piece of up to 7 bytes copied
-    // into a block of its own is not half of it; a piece that is all of its
-    // storage but that rounding counts as all of it, so that it moves on
-    // without another copy.
-    pub(crate) fn is_bounded(&self) -> bool {
-        let capacity = match &self.owner {
-            Owner::Block(block) => block.capacity(),
-            Owner::Slot(slot) => slot.capacity(),
             // A buffer's adopted storage, as a block; a vector given as
             // data is shared in pieces whatever their size.
-            Owner::Adopted(vector) => vector.capacity(),
-            _ => return true,
-        };
-        bounded(self.length, capacity)
+            Owner::Adopted(vector) => bounded(self.length, vector.capacity()),
+            _ => true,
+        }
     }
 
     /// The bytes.
@@ -301,14 +290,17 @@ impl SharedBuffer {
     }
 
     /// The bytes as an [`OwnedBuffer`], writable, when this is the only
-    /// holder of their storage, a heap block, a vector or a pool's slot: the
-    /// last holder of data sent and acknowledged writes it again. The
-    /// storage's bytes around the window that are initialized become its
-    /// room: none of a heap block's, since a stream buffer leaves the room
-    /// after its data uninitialized; a vector's own bytes before and after
-    /// the window, when it was given as data; all of a pool slot's. Gives the
-    /// bytes back unchanged when anything else holds the storage, and for
-    /// static and foreign owners, whose bytes are never written.
+    /// holder of their storage, a heap block, a vector given as data or a
+    /// pool's slot: the last holder of data sent and acknowledged writes it
+    /// again. The storage's bytes around the window that are initialized
+    /// become its room: none of a heap block's, since a stream buffer leaves
+    /// the room after its data uninitialized, so a block framed with room
+    /// and shared comes back without its room and is framed apart; a
+    /// vector's own bytes before and after the window; all of a pool slot's.
+    /// Gives the bytes back unchanged when anything else holds the storage;
+    /// for a vector a stream buffer adopted as its storage, whose capacity
+    /// past its data is uninitialized; and for static and foreign owners,
+    /// whose bytes are never written.
     pub fn try_unique(mut self) -> Result<OwnedBuffer, Self> {
         let start = self.address.0.as_ptr() as usize;
         // The window's address, derived from the storage itself so that it

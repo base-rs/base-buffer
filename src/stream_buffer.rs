@@ -687,8 +687,8 @@ impl StreamBuffer {
             // which is not, is released, so that the next use takes a block
             // of the size the buffer keeps.
             if shrink {
-                if let Owner::Block(block) = &mut self.storage.owner
-                    && !self.borrowed
+                if self.resizable()
+                    && let Owner::Block(block) = &mut self.storage.owner
                 {
                     // A block that cannot shrink is kept as it is.
                     let _ = block.resize(kept);
@@ -753,6 +753,22 @@ impl StreamBuffer {
         self.initialized = 0;
     }
 
+    // Whether the storage is a heap block the buffer may resize: all of the
+    // block, which nothing else holds. A provider's block may be a window of
+    // one, after room for layers below or beside another holder's window.
+    #[inline]
+    fn resizable(&self) -> bool {
+        match &self.storage.owner {
+            Owner::Block(block) => {
+                !self.borrowed
+                    && self.storage.address.0 == block.bytes().0
+                    && self.storage.length == block.capacity()
+                    && block.is_unique()
+            }
+            _ => false,
+        }
+    }
+
     // Whether the storage is the buffer's own heap storage, a block or an
     // adopted vector, which shrinks once no longer needed.
     #[inline]
@@ -762,8 +778,8 @@ impl StreamBuffer {
 
     // Make room for `room` bytes after the data: in place when nothing else
     // holds the storage, moving the data to its front and growing a heap
-    // block as needed, or within a pool lease's range, moving the data to its
-    // start, and in new storage otherwise, to which the data moves.
+    // block as needed, or within a pool's slot after what it shared, moving
+    // the data there, and in new storage otherwise, to which the data moves.
     #[cold]
     fn make_room(&mut self, room: usize) {
         // Whether the storage was needed lately, before this need counts.
@@ -794,12 +810,13 @@ impl StreamBuffer {
             // with the data where it is. A vector, which cannot grow, moves
             // its data to its front whenever the room then fits, which costs
             // what moving it to a block would, without the allocation.
-            let block = !self.borrowed && matches!(self.storage.owner, Owner::Block(_));
+            let block = self.resizable();
             let compact = match () {
                 _ if block => self.head > 0 && length <= self.head,
                 _ if fits => self.head > 0,
-                // A pool slot, a vector or a loan too small for the room: a
-                // vector is not grown, since its allocation is not a block's.
+                // A pool slot, a vector, a provider's window or a loan too small
+                // for the room: none is grown, since none is a whole block
+                // the buffer alone holds.
                 _ => {
                     self.relocate(length, room, size);
                     return;
@@ -894,14 +911,19 @@ impl StreamBuffer {
                 .then(|| pool.try_acquire())
                 .flatten()
                 .map(OwnedBuffer::from),
-            Some(Source::Other(provider)) => provider.allocate(length + room).map(|mut buffer| {
-                // The window and the room after it, all initialized, as the
-                // storage; the room before it is for layers below, which
-                // reads and the buffer's own data never need.
-                buffer.filled(buffer.tailroom);
-                buffer.headroom = 0;
-                buffer
-            }),
+            // Sized as a block would be, and taken only when it holds the
+            // data and the room: the provider's word is not trusted.
+            Some(Source::Other(provider)) => provider
+                .allocate(size.max(length + room))
+                .filter(|buffer| buffer.length + buffer.tailroom >= length + room)
+                .map(|mut buffer| {
+                    // The window and the room after it, all initialized, as
+                    // the storage; the room before it is for layers below,
+                    // which reads and the buffer's own data never need.
+                    buffer.filled(buffer.tailroom);
+                    buffer.headroom = 0;
+                    buffer
+                }),
         };
         let (storage, initialized) = match provided {
             Some(buffer) => {
@@ -1066,7 +1088,8 @@ impl StreamBuffer {
 
     /// Share `bytes`, with the `before` bytes right before them, beyond the
     /// buffer's next change without a copy, when they lie before the end of
-    /// what the buffer [fenced](Self::fence), in its own heap storage: a
+    /// what the buffer [fenced](Self::fence), and its storage may be kept,
+    /// a pool's slot only while its pool has one free: a
     /// fenced piece, any part of one, or data before one, which fencing a
     /// piece leaves unwritten too;
     /// `None` otherwise, whatever they are a slice of, for the caller to copy
@@ -1085,6 +1108,13 @@ impl StreamBuffer {
             .wrapping_sub(self.base().0.as_ptr() as usize)
             .wrapping_sub(before);
         if bytes.is_empty() || start >= self.split || length > self.split - start {
+            return None;
+        }
+        // A pool's slot, fenced while its pool had a slot free, is shared
+        // only while it still has one, by the rule `keep` follows.
+        if let Owner::Slot(slot) = &self.storage.owner
+            && !slot.keeps()
+        {
             return None;
         }
         // SAFETY: `start` is within the storage, before `split`.

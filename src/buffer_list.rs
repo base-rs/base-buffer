@@ -632,11 +632,8 @@ impl BufferList {
             first.split_to(limit)
         };
         self.shared -= piece.len();
-        if piece.is_bounded() {
-            Some(piece)
-        } else {
-            Some(SharedBuffer::copy(&piece))
-        }
+        // Kept by the storage's class, as `keep` keeps it.
+        Some(piece.keep())
     }
 
     /// Drop all the data, keeping the own storage and the queue's memory for

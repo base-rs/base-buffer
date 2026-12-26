@@ -418,11 +418,12 @@ fn pooled_loans_take_the_lease_and_give_it_back() {
     buffer.restore(loan, n);
     assert!((matches!(buffer.storage.owner, Owner::Slot(_)) && buffer.lent == 0));
     assert_eq!(buffer.data(), b"\x01\x01\x01\x01\x01\x01\x01\x010123");
-    // A piece left before the lease's range is shared through the slot.
+    // The data restored in place is taken as any data is, a small piece
+    // copied.
     let shared = buffer.take_front(usize::MAX);
     assert_eq!(shared.len(), 12);
     drop((piece, shared));
-    // A dropped loan leaves the data behind in the view; writing moves it.
+    // A dropped loan leaves the data in the slot, and the room returns.
     read(&mut buffer, b"ab");
     drop(buffer.lend());
     read(&mut buffer, b"cd");

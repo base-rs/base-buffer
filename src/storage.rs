@@ -16,6 +16,7 @@ use core::ptr::NonNull;
 /// How costly it is to keep storage alive, which decides whether data kept
 /// beyond a call shares its storage or is copied out of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Class {
     /// The heap, vectors and other owners of their own: kept data shares its
     /// storage when it is at least about half of it.

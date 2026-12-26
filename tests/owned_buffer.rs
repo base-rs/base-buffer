@@ -331,8 +331,9 @@ fn a_stream_buffer_grows_into_any_providers_storage() {
     assert_eq!(&buffer.data()[63..65], [1, 2]);
     // A layer over a pool hands out slots with room before them, which the
     // stream buffer does not need; the slot returns with the buffer.
-    let pool: &'static SlotPool = Box::leak(Box::new(SlotPool::new(1, 256).unwrap()));
-    let mut buffer = StreamBuffer::with_read_size(64).with_provider(Layer::new(pool, 8, 8, 128));
+    let pool = SlotPool::new(1, 256).unwrap();
+    let mut buffer =
+        StreamBuffer::with_read_size(64).with_provider(Layer::new(pool.clone(), 8, 8, 128));
     buffer.extend(&[3; 100]);
     assert!(pool.try_acquire().is_none());
     // The slot past the layer's headroom, which is the layers' below.
@@ -341,12 +342,113 @@ fn a_stream_buffer_grows_into_any_providers_storage() {
     assert_eq!(buffer.data().len(), 200);
     drop(buffer);
     assert!(pool.try_acquire().is_some());
-    // A pool behind a reference is still taken as a pool.
-    let mut buffer = StreamBuffer::with_read_size(64).with_provider(pool);
-    buffer.extend(&[5; 100]);
-    assert!(pool.try_acquire().is_none());
-    assert_eq!(<&SlotPool as Provider>::reserve(&pool), Reserve::NONE);
-    drop(buffer);
+    // A pool behind a reference is still named as a pool.
+    assert!(<&SlotPool as Provider>::slot_pool(&&pool).is_some());
+    assert_eq!(<&SlotPool as Provider>::reserve(&&pool), Reserve::NONE);
     // A layer whose room overflows allocates nothing.
     assert!(Layer::new(Heap, 0, usize::MAX, 1).allocate(1).is_none());
+    // Nor one for a payload past its unit, which one unit cannot carry.
+    let tls = Layer::new(Heap, 5, 17, 16 * 1024);
+    assert!(tls.allocate(16 * 1024).is_some());
+    assert!(tls.allocate(16 * 1024 + 1).is_none());
+    // Nor one over a provider whose segment lacks the room.
+    struct Short;
+    impl Provider for Short {
+        fn allocate(&self, _: usize) -> Option<OwnedBuffer> {
+            Some(OwnedBuffer::with_capacity(1))
+        }
+    }
+    assert!(Layer::new(Short, 4, 4, 64).allocate(32).is_none());
+    // Nor one whose room alone overflows, for an empty payload.
+    assert!(Layer::new(Heap, 1, usize::MAX, 1).allocate(0).is_none());
+    // Nor one over a provider with nothing free.
+    let pool = SlotPool::new(1, 64).unwrap();
+    let held = pool.try_acquire().unwrap();
+    assert!(Layer::new(pool.clone(), 4, 4, 32).allocate(8).is_none());
+    drop(held);
+}
+
+// A provider is safe code, so a stream buffer trusts nothing of what it
+// returns: storage too small is set aside for the heap's, and a window of a
+// block, after room before it or beside another holder's window, is never
+// resized in place.
+#[test]
+fn a_stream_buffer_trusts_no_providers_storage() {
+    struct Short;
+    impl Provider for Short {
+        fn allocate(&self, _: usize) -> Option<OwnedBuffer> {
+            Some(OwnedBuffer::with_capacity(1))
+        }
+    }
+    let mut buffer = StreamBuffer::with_read_size(64).with_provider(Short);
+    let spare = buffer.spare_up_to(64);
+    assert_eq!(spare.len(), 64);
+    spare.fill(0xaa);
+    buffer.filled(64);
+    buffer.extend(&[0xbb; 100]);
+    assert_eq!(
+        buffer.data(),
+        [[0xaa; 64].as_slice(), &[0xbb; 100]].concat()
+    );
+    // Half of a block whose other half the provider keeps and writes.
+    #[derive(Clone)]
+    struct Halves(std::sync::Arc<std::sync::Mutex<Vec<OwnedBuffer>>>);
+    impl Provider for Halves {
+        fn allocate(&self, payload: usize) -> Option<OwnedBuffer> {
+            let mut whole = OwnedBuffer::with_capacity(payload * 2);
+            whole.filled(whole.tailroom());
+            let front = whole.split_to(payload);
+            self.0.lock().unwrap().push(whole);
+            Some(front)
+        }
+    }
+    let halves = Halves(std::sync::Arc::default());
+    let mut buffer = StreamBuffer::with_read_size(8).with_provider(halves.clone());
+    buffer.extend(b"abcdefgh");
+    buffer.extend(&[1; 64]);
+    buffer.advance(buffer.len());
+    buffer.extend(&[2; 300]);
+    for other in halves.0.lock().unwrap().iter_mut() {
+        other.data_mut().fill(0x55);
+    }
+    assert_eq!(buffer.data(), [2; 300]);
+    // A layer's window, after its headroom, keeps its data as it grows and
+    // shrinks.
+    let mut buffer =
+        StreamBuffer::with_read_size(8).with_provider(Layer::new(Heap, 16, 0, usize::MAX));
+    buffer.extend(b"abcdefgh");
+    buffer.extend(b"ijkl");
+    assert_eq!(buffer.data(), b"abcdefghijkl");
+    buffer.extend(&[b'm'; 1000]);
+    assert_eq!(&buffer.data()[..13], b"abcdefghijklm");
+    buffer.advance(buffer.len());
+    buffer.extend(b"again");
+    assert_eq!(buffer.data(), b"again");
+}
+
+// What a list or a stream buffer keeps follows the storage's class: a pool's
+// slot is shared only while its pool has one free, when it is taken or when
+// a fenced piece is shared.
+#[test]
+fn kept_pieces_follow_the_pools_free_slots() {
+    let pool = SlotPool::new(1, 4096).unwrap();
+    let mut lease = pool.try_acquire().unwrap();
+    lease.as_mut().fill(1);
+    let piece = SharedBuffer::from(lease.freeze());
+    let address = piece.as_ptr();
+    let mut list = BufferList::new();
+    list.push(piece);
+    let kept = list.take_front(usize::MAX).unwrap();
+    assert_ne!(kept.as_ptr(), address);
+    assert_eq!(kept, vec![1; 4096]);
+    drop(kept);
+    let pool = SlotPool::new(2, 1024).unwrap();
+    let mut buffer = StreamBuffer::with_read_size(1024).with_provider(pool.clone());
+    buffer.extend(&[7; 1024]);
+    assert!(buffer.fence(0..1024));
+    assert!(buffer.share(buffer.data(), 0).is_some());
+    let held = pool.try_acquire().unwrap();
+    assert!(buffer.share(buffer.data(), 0).is_none());
+    drop(held);
+    assert!(buffer.share(buffer.data(), 0).is_some());
 }
