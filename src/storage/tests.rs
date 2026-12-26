@@ -89,7 +89,10 @@ const RING_TABLE: StorageTable = StorageTable {
     base: |state, index| {
         // SAFETY: as above; the slot is within the ring's bytes.
         let ring = unsafe { state.cast::<Ring>().as_ref() };
-        NonNull::new(ring.bytes[index * SIZE].get()).unwrap()
+        // From the whole ring's bytes, so that the pointer reaches the slot's
+        // every byte, not only its first.
+        let start = core::cell::UnsafeCell::raw_get(ring.bytes.as_ptr().wrapping_add(index * SIZE));
+        NonNull::new(start).unwrap()
     },
     class: Class::Scarce,
     available: |_| false,
