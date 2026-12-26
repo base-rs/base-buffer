@@ -20,6 +20,6 @@ base-http main (`fe5244c9`) on base-buffer 0.4.0 (`main040`) against the same tr
 
 `tables.py` makes `table.md` from `results/`.
 
-- **At concurrency 1,** where repeats agree to 46 to 713 instructions, apart from the host's outliers in the 1 MiB response, the pooled proxy moves by −102 to +225 instructions a request, −0.02% to +0.11%.
-- **At concurrency 32,** repeats spread by 46 to 10,074 instructions, and every case's ranges overlap but hello's, +23, as at concurrency 1.
-- **None of it is pool work.** No case runs pool code differently: slots come from `try_acquire`, unchanged, and a return's new path runs only while a waiter waits, which nothing here does. The 1 MiB upload's +225, hello's +23, which pools no body, and the heap control's +18, which takes no slot at all, are how the two builds' code is generated.
+- **At concurrency 1,** where repeats agree to within 1 to 713 instructions, apart from the host's outliers in the 1 MiB response, the pooled proxy moves by −102 to +225 instructions a request, −0.02% to +0.11%.
+- **At concurrency 32,** repeats spread by 5 to 10,074 instructions, and every case's ranges overlap but hello's, +23, as at concurrency 1.
+- **None of it is pool work.** No request runs pool code differently: slots come from `try_acquire`, unchanged, and a return's new path runs only while a waiter waits, which nothing here does; only building and dropping each connection's pool differ, `Waiters::new()` in place of an `Event`, spread over all of a connection's requests. The 1 MiB upload's +225, hello's +23, which pools no body, and the heap control's +18, which takes no slot at all, are how the two builds' code is generated.
