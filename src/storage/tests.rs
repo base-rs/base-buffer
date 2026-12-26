@@ -37,10 +37,14 @@ impl Ring {
 
     // A received frame of `bytes` in a slot taken from the ring.
     fn receive(&self, bytes: &[u8]) -> Option<OwnedBuffer> {
+        self.receive_as(&RING, bytes)
+    }
+
+    fn receive_as(&self, table: &'static StorageTable, bytes: &[u8]) -> Option<OwnedBuffer> {
         let index = self.ready.lock().unwrap().pop()?;
         self.holders[index].store(1, Ordering::Relaxed);
         let slot = Slot {
-            table: &RING,
+            table,
             state: NonNull::from(self).cast(),
             index,
         };
@@ -61,7 +65,7 @@ impl Ring {
     }
 }
 
-static RING: StorageTable = StorageTable {
+const RING_TABLE: StorageTable = StorageTable {
     retain: |state, index| {
         // SAFETY: a holder keeps the ring alive.
         let ring = unsafe { state.cast::<Ring>().as_ref() };
@@ -89,6 +93,14 @@ static RING: StorageTable = StorageTable {
     },
     class: Class::Scarce,
     available: |_| false,
+};
+
+static RING: StorageTable = RING_TABLE;
+
+// The same ring, as storage a kept piece may keep, as a heap block's.
+static ABUNDANT: StorageTable = StorageTable {
+    class: Class::Abundant,
+    ..RING_TABLE
 };
 
 #[test]
@@ -142,4 +154,39 @@ fn every_owner_is_shared_and_classed() {
         assert_eq!(clone, owner);
         assert_eq!(clone.class(), Class::Abundant);
     }
+}
+
+#[test]
+fn only_the_same_writable_storage_is_the_same() {
+    let block = SharedBuffer::copy_from_slice(b"block");
+    let other = SharedBuffer::copy_from_slice(b"block");
+    let vector = alloc::sync::Arc::new(b"vector".to_vec());
+    let pool = crate::SlotPool::new(2, 8).unwrap();
+    let slot = OwnedBuffer::from(pool.try_acquire().unwrap());
+    let owners = [
+        &block.owner,
+        &other.owner,
+        &Owner::Adopted(vector.clone()),
+        &slot.owner,
+        &Owner::Vec(vector.clone()),
+        &Owner::Static,
+    ];
+    for (i, this) in owners.iter().enumerate() {
+        for (j, that) in owners.iter().enumerate() {
+            assert_eq!(this.same(that), i == j && i < 4, "{i} {j}");
+        }
+    }
+    assert!(Owner::Adopted(vector.clone()).same(&Owner::Adopted(vector)));
+}
+
+#[test]
+fn abundant_slots_are_kept_by_size_alone() {
+    let ring = Ring::new(1);
+    let frame = ring.receive_as(&ABUNDANT, &[8; SIZE]).unwrap().share();
+    assert_eq!(frame.class(), Class::Abundant);
+    let address = frame.as_ptr();
+    assert_eq!(frame.clone().keep().as_ptr(), address);
+    assert_ne!(frame.range(..4).keep().as_ptr(), address);
+    drop(frame);
+    assert_eq!(ring.ready(), 1);
 }

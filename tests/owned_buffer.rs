@@ -320,3 +320,33 @@ fn stacked_layers_frame_one_segment_in_place() {
         assert_eq!(list.count(), 1);
     }
 }
+
+#[test]
+fn a_stream_buffer_grows_into_any_providers_storage() {
+    // A provider that is not a pool: every growth asks it.
+    let mut buffer = StreamBuffer::with_read_size(64).with_provider(Heap);
+    buffer.extend(&[1; 64]);
+    buffer.extend(&[2; 200]);
+    assert!(buffer.capacity() >= 264);
+    assert_eq!(&buffer.data()[63..65], [1, 2]);
+    // A layer over a pool hands out slots with room before them, which the
+    // stream buffer does not need; the slot returns with the buffer.
+    let pool: &'static SlotPool = Box::leak(Box::new(SlotPool::new(1, 256).unwrap()));
+    let mut buffer = StreamBuffer::with_read_size(64).with_provider(Layer::new(pool, 8, 8, 128));
+    buffer.extend(&[3; 100]);
+    assert!(pool.try_acquire().is_none());
+    // The slot past the layer's headroom, which is the layers' below.
+    assert_eq!(buffer.capacity(), 256 - 8);
+    buffer.extend(&[4; 100]);
+    assert_eq!(buffer.data().len(), 200);
+    drop(buffer);
+    assert!(pool.try_acquire().is_some());
+    // A pool behind a reference is still taken as a pool.
+    let mut buffer = StreamBuffer::with_read_size(64).with_provider(pool);
+    buffer.extend(&[5; 100]);
+    assert!(pool.try_acquire().is_none());
+    assert_eq!(<&SlotPool as Provider>::reserve(&pool), Reserve::NONE);
+    drop(buffer);
+    // A layer whose room overflows allocates nothing.
+    assert!(Layer::new(Heap, 0, usize::MAX, 1).allocate(1).is_none());
+}

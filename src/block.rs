@@ -148,15 +148,14 @@ impl Block {
     ///
     /// As for `allocate`.
     pub(crate) fn allocate_zeroed(capacity: usize) -> Self {
+        const _: () =
+            assert!(UNIT == size_of::<u64>() && align_of::<Header>() == align_of::<u64>());
         let units = units_for(capacity).expect("block size overflow");
-        // SAFETY: the layout of `units` units, which `units_for` bounds, is
-        // not empty.
-        let layout = unsafe { layout(units) };
-        // SAFETY: as above.
-        let start = unsafe { alloc::alloc::alloc_zeroed(layout) };
-        let Some(start) = NonNull::new(start) else {
-            alloc::alloc::handle_alloc_error(layout)
-        };
+        // Zeroed words of a unit each have the layout of exactly `units`
+        // units, as `allocate`'s boxed slice does, and are allocated zeroed
+        // rather than written.
+        let start =
+            NonNull::from(Box::leak(alloc::vec![0u64; units].into_boxed_slice())).cast::<u8>();
         // SAFETY: the allocation is new, of `units` units.
         Self {
             header: unsafe { Self::header_in(start, units) },

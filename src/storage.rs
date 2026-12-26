@@ -153,6 +153,18 @@ pub(crate) enum Owner {
 }
 
 impl Owner {
+    /// Whether both hold the same writable storage: a block, an adopted
+    /// vector or a slot; other kinds are never written, so never the same.
+    #[inline]
+    pub(crate) fn same(&self, other: &Owner) -> bool {
+        match (self, other) {
+            (Owner::Block(this), Owner::Block(other)) => this.same(other),
+            (Owner::Adopted(this), Owner::Adopted(other)) => Arc::ptr_eq(this, other),
+            (Owner::Slot(this), Owner::Slot(other)) => this.same(other),
+            _ => false,
+        }
+    }
+
     /// Another holder of the same storage.
     #[inline]
     pub(crate) fn share(&self) -> Self {

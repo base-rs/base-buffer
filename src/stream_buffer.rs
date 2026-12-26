@@ -590,12 +590,7 @@ impl StreamBuffer {
             && loan.address.0 == here
             && loan.headroom == 0
             && loan.length.checked_add(loan.tailroom) == Some(self.lent)
-            && match (&loan.owner, &self.storage.owner) {
-                (Owner::Block(lent), Owner::Block(block)) => lent.same(block),
-                (Owner::Adopted(lent), Owner::Adopted(vector)) => Arc::ptr_eq(lent, vector),
-                (Owner::Slot(lent), Owner::Slot(slot)) => lent.same(slot),
-                _ => false,
-            }
+            && loan.owner.same(&self.storage.owner)
     }
 
     // The room a read is offered, at most `limit`.
