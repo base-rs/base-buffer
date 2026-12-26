@@ -663,7 +663,7 @@ impl StreamBuffer {
             || match &mut *self.storage.owner {
                 Owner::Block(block) => whole || block.is_unique(),
                 Owner::Pool(slot) => whole || slot.is_unique(),
-                // `get_mut` acquires every other holder's release of the vector.
+                // `is_unique` acquires every other holder's release of the vector.
                 Owner::Adopted(vector) => whole || vector.is_unique(),
                 _ => false,
             };

@@ -21,9 +21,13 @@ struct Counted {
     vector: Vec<u8>,
 }
 
+const _: () = assert!(core::mem::offset_of!(Counted, count) == 0);
+
 /// One counted holder of a vector given as data or adopted as a stream
 /// buffer's storage. Holders only read the vector, but for the one alone,
-/// which may take it back.
+/// which may take it back. Transparent, so that the pointer is an owner's
+/// first word after its tag, as `Owner::count` reads it.
+#[repr(transparent)]
 pub(crate) struct Vector {
     inner: NonNull<Counted>,
 }

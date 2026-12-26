@@ -52,7 +52,10 @@ pub(crate) enum Class {
 /// to a pool and wake one of its waiters.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct StorageTable {
-    /// Take the slot back from its last holder, which has counted itself out.
+    /// Take the slot back from its last holder. The count is then 1 or 0:
+    /// a holder the count showed alone writes nothing, and the last of
+    /// several has counted itself out; the provider sets it to 1 again as
+    /// it hands the slot out.
     pub(crate) release: unsafe fn(NonNull<()>, NonNull<AtomicU32>),
     /// The slot's bytes.
     pub(crate) capacity: unsafe fn(NonNull<()>, NonNull<AtomicU32>) -> usize,
@@ -77,6 +80,8 @@ pub(crate) struct Slot {
     pub(crate) state: NonNull<()>,
     pub(crate) table: &'static StorageTable,
 }
+
+const _: () = assert!(core::mem::offset_of!(Slot, count) == 0);
 
 // SAFETY: a slot's provider state is shared between threads by design, its
 // counts are atomic, and its bytes are reached only through the windows of the
@@ -158,8 +163,8 @@ impl Drop for Slot {
 /// Whoever owns a handle's bytes. Moving the owner does not move the bytes,
 /// and every owner is `Send` and `Sync`.
 ///
-/// The tag is a whole word, so that an owner is whole words with no padding,
-/// read and passed as words, and its values are chosen: static bytes are 0,
+/// The tag is a whole word, so that an owner is whole words, read and passed
+/// as words, any after the tag possibly padding, and its values are chosen: static bytes are 0,
 /// and every counted kind's, a pool's slot, a heap block, a vector and
 /// another provider's slot, is odd, each holding a pointer to its count
 /// first, so that one test of the tag finds static bytes and one of its bit
@@ -209,7 +214,8 @@ impl Owner {
         }
     }
 
-    /// The count of a pool slot's, a heap block's or a vector's holders,
+    /// The count of a pool slot's, a heap block's, a vector's or another
+    /// provider's slot's holders,
     /// which each reaches through the pointer it holds first, so that they
     /// are counted the same way; `None` for other kinds.
     #[inline(always)]

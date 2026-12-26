@@ -49,7 +49,8 @@ impl BytePointer {
 // The most holders a pool's slot, a block or a vector has at once: sharing
 // past it panics, having undone its count, long before the count could wrap.
 // Half the count's range, as `Arc` bounds its own, so that the test is the
-// sign of the incremented count. Unit tests reach it through real clones.
+// sign of the count before the increment. Unit tests reach it through real
+// clones.
 #[cfg(not(test))]
 pub(crate) const COUNT_LIMIT: u32 = 1 << 31;
 #[cfg(test)]
@@ -64,6 +65,8 @@ struct Header {
     // The units before the header, so at most 32 GiB of bytes.
     units: u32,
 }
+
+const _: () = assert!(core::mem::offset_of!(Header, count) == 0);
 
 pub(crate) const HEADER: usize = size_of::<Header>();
 
@@ -101,7 +104,10 @@ pub(crate) struct ResizeError;
 /// One counted handle to a heap block: its bytes, then a count of its
 /// holders, in one allocation, so that the bytes start where the allocation
 /// does, aligned to the header's eight bytes. The bytes start uninitialized; a stream
-/// buffer initializes them before anyone reads them.
+/// buffer initializes them before anyone reads them. Transparent, so that the
+/// pointer is an owner's first word after its tag, and the count the header's
+/// first field, as `Owner::count` reads them.
+#[repr(transparent)]
 pub(crate) struct Block {
     header: NonNull<Header>,
 }

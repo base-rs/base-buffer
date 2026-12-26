@@ -369,6 +369,8 @@ pub(crate) struct PoolSlot {
     index: usize,
 }
 
+const _: () = assert!(core::mem::offset_of!(PoolSlot, readers) == 0);
+
 // SAFETY: the slab is shared between threads by design, its counts are
 // atomic, and its bytes are reached only through the windows of the handles
 // holding its slots, under their rules.
