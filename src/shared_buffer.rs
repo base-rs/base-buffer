@@ -47,6 +47,23 @@ pub struct SharedBuffer {
 impl Clone for SharedBuffer {
     #[inline]
     fn clone(&self) -> Self {
+        if let Owner::Slot(_) = self.owner {
+            return self.clone_slot();
+        }
+        Self {
+            owner: self.owner.share(),
+            address: self.address,
+            length: self.length,
+        }
+    }
+}
+
+impl SharedBuffer {
+    // A clone of a piece of a provider's slot, out of line, so that cloning
+    // other kinds of storage does not save the registers the slot's table
+    // call needs.
+    #[inline(never)]
+    fn clone_slot(&self) -> Self {
         Self {
             owner: self.owner.share(),
             address: self.address,
