@@ -468,6 +468,15 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
                 }
             }
             assert_eq!(list.len(), model.len());
+            // Every segment is found by its index as the walk finds it.
+            let walked: Vec<&[u8]> = list.iter().collect();
+            assert_eq!(list.buffer_count(), walked.len());
+            for (index, segment) in walked.iter().enumerate() {
+                assert_eq!(
+                    std::ptr::from_ref(list.buffer(index)),
+                    std::ptr::from_ref(*segment)
+                );
+            }
             assert_eq!(list.is_empty(), model.is_empty());
             assert!(list.segments().all(|segment| !segment.is_empty()));
             assert_eq!(list.segments().next().unwrap_or(&[]), list.data());

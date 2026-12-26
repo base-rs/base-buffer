@@ -90,6 +90,11 @@ struct Rest {
     entries: VecDeque<Entry>,
     // The length of the own data in `entries`.
     own: usize,
+    // The own data between removed from its front since its ranges were
+    // last all removed, so that a range starting at `start` lies at `start -
+    // consumed` in the own data between, and any segment is found without
+    // walking the queue.
+    consumed: usize,
     // The most entries held since the queue last emptied.
     used: usize,
     // The emptyings in a row that needed no more than half the queue's room,
@@ -139,7 +144,9 @@ impl Rest {
 
 enum Entry {
     Shared(SharedBuffer),
-    Own(usize),
+    // A range of the own data between: where it starts, counted as the
+    // queue's `consumed` is, and its length.
+    Own { start: usize, length: usize },
 }
 
 impl BufferList {
@@ -246,7 +253,10 @@ impl BufferList {
         let rest = self.rest.get_or_insert_with(Box::default);
         let after = self.own.len() - self.front - rest.own;
         if after != 0 {
-            rest.entries.push_back(Entry::Own(after));
+            rest.entries.push_back(Entry::Own {
+                start: rest.consumed + rest.own,
+                length: after,
+            });
             rest.own += after;
         }
         rest.entries.push_back(Entry::Shared(data));
@@ -301,13 +311,14 @@ impl BufferList {
         let front = (self.front != 0).then(|| self.own.take_front(self.front));
         let rest = self.rest.get_or_insert_with(Box::default);
         for entry in &mut rest.entries {
-            if let Entry::Own(length) = *entry {
+            if let Entry::Own { length, .. } = *entry {
                 let piece = self.own.take_front(length);
                 self.shared += piece.len();
                 *entry = Entry::Shared(piece);
             }
         }
         rest.own = 0;
+        rest.consumed = 0;
         if let Some(front) = front {
             self.shared += front.len();
             let first = self
@@ -372,6 +383,7 @@ impl BufferList {
             .as_mut()
             .map(|rest| {
                 rest.own = 0;
+                rest.consumed = 0;
                 core::mem::take(&mut rest.entries)
             })
             .unwrap_or_default();
@@ -390,7 +402,7 @@ impl BufferList {
         for entry in &entries {
             match entry {
                 Entry::Shared(segment) => self.own.extend(segment),
-                Entry::Own(length) => {
+                Entry::Own { length, .. } => {
                     self.own.extend(&own[at..at + length]);
                     at += length;
                 }
@@ -439,6 +451,41 @@ impl BufferList {
             between,
             after: (!after.is_empty()).then_some(after),
         }
+    }
+
+    // The segment at `index`, as `segments` gives them, without walking the
+    // segments before it; `None` past the last.
+    fn segment(&self, mut index: usize) -> Option<&[u8]> {
+        let own = self.own.data();
+        let Some(first) = &self.first else {
+            return (index == 0 && !own.is_empty()).then_some(own);
+        };
+        if self.front != 0 {
+            if index == 0 {
+                return Some(&own[..self.front]);
+            }
+            index -= 1;
+        }
+        if index == 0 {
+            return Some(first);
+        }
+        index -= 1;
+        let mut between = 0;
+        if let Some(rest) = self.rest.as_deref() {
+            if let Some(entry) = rest.entries.get(index) {
+                return Some(match entry {
+                    Entry::Shared(segment) => segment,
+                    Entry::Own { start, length } => {
+                        let at = self.front + start - rest.consumed;
+                        &own[at..at + length]
+                    }
+                });
+            }
+            index -= rest.entries.len();
+            between = rest.own;
+        }
+        let after = &own[self.front + between..];
+        (index == 0 && !after.is_empty()).then_some(after)
     }
 
     /// The number of segments, as [`segments`](Self::segments) gives them.
@@ -519,9 +566,10 @@ impl BufferList {
             return;
         }
         match rest.entries.pop_front() {
-            Some(Entry::Own(length)) => {
+            Some(Entry::Own { length, .. }) => {
                 self.front = length;
                 rest.own -= length;
+                rest.consumed += length;
                 match rest.entries.pop_front() {
                     Some(Entry::Shared(next)) => self.first = Some(next),
                     _ => unreachable!("own data followed by a shared segment"),
@@ -548,6 +596,7 @@ impl BufferList {
         {
             rest.entries.clear();
             rest.own = 0;
+            rest.consumed = 0;
             rest.keep_room();
         }
     }
@@ -648,11 +697,10 @@ impl<'a> IntoIterator for &'a BufferList {
     }
 }
 
-// `buffer(index)` walks the segments from the front, since own ranges are
-// recorded by length, so preparing every segment's vector costs the square
-// of their count; owned vectored writes of a list, which base-http does not
-// make, are the buffer model's step 3, which decides how own data is handed
-// to them.
+// A list handed to an owned operation is itself the owner of its own data's
+// ranges, with no count a range, as the buffer model's step 3 decided;
+// `buffer(index)` finds any segment without walking the list, so preparing
+// every segment's vector walks it once.
 // SAFETY: each segment is a `SharedBuffer`, whose bytes stay where they are
 // while it is held, whatever moves, or a range of the own storage, a heap
 // block, pool slot, vector or loan whose bytes stay where they are when the
@@ -664,7 +712,7 @@ unsafe impl IoBufSequence for BufferList {
     }
 
     fn buffer(&self, index: usize) -> &[u8] {
-        self.iter().nth(index).expect("a segment")
+        self.segment(index).expect("a segment")
     }
 }
 
@@ -692,7 +740,7 @@ impl core::fmt::Debug for Entry {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Shared(segment) => segment.fmt(formatter),
-            Self::Own(length) => write!(formatter, "Own({length})"),
+            Self::Own { length, .. } => write!(formatter, "Own({length})"),
         }
     }
 }
@@ -704,12 +752,12 @@ impl<'a> BufferListIter<'a> {
     fn segment(&mut self, entry: &'a Entry, back: bool) -> &'a [u8] {
         match entry {
             Entry::Shared(segment) => segment,
-            Entry::Own(length) if back => {
+            Entry::Own { length, .. } if back => {
                 let (rest, range) = self.between.split_at(self.between.len() - length);
                 self.between = rest;
                 range
             }
-            Entry::Own(length) => {
+            Entry::Own { length, .. } => {
                 let (range, rest) = self.between.split_at(*length);
                 self.between = rest;
                 range
