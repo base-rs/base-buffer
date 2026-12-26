@@ -57,6 +57,11 @@ pub(crate) struct Waiter<'a> {
 // under its lock, and its `linked` not at all.
 unsafe impl Send for Waiter<'_> {}
 
+// SAFETY: A shared reference to a waiter reaches nothing: only its owner,
+// through its pin, and the list, under its lock, read or write the node. So
+// the `acquire` futures stay `Sync`, as they were with `event-listener`.
+unsafe impl Sync for Waiter<'_> {}
+
 impl Waiters {
     pub(crate) fn new() -> Self {
         Self {
@@ -140,10 +145,10 @@ impl<'a> Waiter<'a> {
         let node = this.node.get();
         // SAFETY: Only the owner reaches `linked`, through the pin.
         if unsafe { (*node).linked } {
-            let mut list = this.waiters.list.lock();
+            let list = this.waiters.list.lock();
             // SAFETY: The node is on the list or was taken off by a
             // notification, and the lock is held.
-            let previous = unsafe {
+            unsafe {
                 if (*node).notified {
                     drop(list);
                     (*node).linked = false;
@@ -152,13 +157,29 @@ impl<'a> Waiter<'a> {
                 if (*node).waker.will_wake(context.waker()) {
                     return false;
                 }
-                // Polled through another waker: leave, and join again with
-                // it below, so that its clone is made outside the lock.
-                list.unlink(NonNull::new_unchecked(node));
-                core::mem::replace(&mut (*node).waker, idle())
-            };
+            }
             drop(list);
-            drop(previous);
+            // Polled through another waker: keep the waiter's place and swap
+            // in a clone of that waker, made outside the lock and installed
+            // under it, dropping the one it replaces outside it again. A
+            // panic in either leaves the node as it was, on the list or
+            // notified, for `drop` to remove.
+            let waker = context.waker().clone();
+            let list = this.waiters.list.lock();
+            // SAFETY: As above.
+            unsafe {
+                if (*node).notified {
+                    // Notified while the clone was made.
+                    drop(list);
+                    (*node).linked = false;
+                    drop(waker);
+                    return true;
+                }
+                let previous = core::mem::replace(&mut (*node).waker, waker);
+                drop(list);
+                drop(previous);
+            }
+            return false;
         }
         let waker = context.waker().clone();
         let mut list = this.waiters.list.lock();
@@ -188,8 +209,10 @@ impl Drop for Waiter<'_> {
         // and the lock is held.
         unsafe {
             if (*node).notified {
-                // Notified but leaving without a slot: pass the notification
-                // on, so the return it announced is not missed.
+                // Notified but leaving before seeing it, with or without a
+                // slot: pass the notification on, so the return it announced
+                // is not missed; if it took a slot, the next waiter's wake is
+                // only spurious.
                 drop(list);
                 self.waiters.notify_one();
                 return;

@@ -38,14 +38,14 @@
 //! `IoBufSequence::io_slices`, `IoBufSequenceMut::io_slices_mut` and
 //! `BufferList::fill_io_slices`, the conversion of [`BufferPoolOptionsError`]
 //! into `std::io::Error`, and a `std::sync::Mutex` guarding the pool's list of
-//! waiting acquirers, in place of the spinlock it uses without `std`.
+//! waiting acquirers, in place of the spinlock that guards it without `std`.
 //!
 //! In every build, pool leases are dropped in task context, never in an
 //! interrupt handler, since returning a slot may wake a waiter and run its
 //! waker: a handler records what completed and a polled task drops the
 //! leases. Without `std`, the spinlock and the waiters' transitions can make
-//! one task spin while another holding them is preempted. The pool wakes a
-//! waiter after releasing their list, so a waker may return a slot of the
+//! one task spin while another holding them is preempted. The pool wakes
+//! waiters after releasing their list, so a waker may return a slot of the
 //! same pool, or poll or drop a pending `acquire` of it, within `wake`.
 
 #![no_std]

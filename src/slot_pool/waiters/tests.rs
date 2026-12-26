@@ -104,27 +104,57 @@ fn a_notification_with_no_waiter_listed_is_dropped() {
     assert_eq!(count.0.load(Ordering::Relaxed), 0);
 }
 
-// Polled again through the same waker, a waiter keeps its place; through
-// another, it rejoins at the back with that waker, which the next
-// notification wakes.
+// Polled again, through the same waker or another, a waiter keeps its
+// place, and the next notification wakes the waker it was last polled with.
 #[test]
-fn a_waiter_polled_through_another_waker_rejoins_with_it() {
+fn a_waiter_polled_through_another_waker_keeps_its_place() {
     let waiters = Waiters::new();
     let (first, first_waker) = counting();
     let (second, second_waker) = counting();
-    let mut waiter = Box::pin(Waiter::new(&waiters));
+    let mut waiter = core::pin::pin!(Waiter::new(&waiters));
     let mut behind = Box::pin(Waiter::new(&waiters));
     let nodes = [waiter.node.get(), behind.node.get()];
     assert!(!wait(waiter.as_mut(), &first_waker));
     assert!(!wait(behind.as_mut(), Waker::noop()));
     assert!(!wait(waiter.as_mut(), &first_waker.clone()));
-    assert_eq!(order(&waiters, &nodes), [0, 1]);
     assert!(!wait(waiter.as_mut(), &second_waker));
-    assert_eq!(order(&waiters, &nodes), [1, 0]);
-    waiters.notify_one();
+    assert_eq!(order(&waiters, &nodes), [0, 1]);
     waiters.notify_one();
     assert_eq!(first.0.load(Ordering::Relaxed), 0);
     assert_eq!(second.0.load(Ordering::Relaxed), 1);
+    assert!(wait(waiter.as_mut(), &second_waker));
+}
+
+// A waker whose clone notifies `waiters`, as a return on another thread
+// might while the waiter clones it outside the lock.
+fn notifying(waiters: &Waiters) -> Waker {
+    use core::task::{RawWaker, RawWakerVTable};
+    // The clone is a waker with no list, which notifies nothing.
+    unsafe fn clone(data: *const ()) -> RawWaker {
+        // SAFETY: The data is null or the waiters, which outlive the waker.
+        if let Some(waiters) = unsafe { data.cast::<Waiters>().as_ref() } {
+            waiters.notify_one();
+        }
+        RawWaker::new(core::ptr::null(), &VTABLE)
+    }
+    unsafe fn ignore(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, ignore, ignore, ignore);
+    let data = (waiters as *const Waiters).cast();
+    // SAFETY: The vtable's functions honour the waker contract trivially.
+    unsafe { Waker::from_raw(RawWaker::new(data, &VTABLE)) }
+}
+
+// Notified while it clones another waker, outside the lock, a waiter sees
+// the notification rather than installing the clone.
+#[test]
+fn a_waiter_notified_while_cloning_another_waker_sees_it() {
+    let waiters = Waiters::new();
+    let mut waiter = core::pin::pin!(Waiter::new(&waiters));
+    assert!(!wait(waiter.as_mut(), Waker::noop()));
+    let notifying = notifying(&waiters);
+    assert!(wait(waiter.as_mut(), &notifying));
+    assert!(!wait(waiter.as_mut(), Waker::noop()));
+    assert_eq!(order(&waiters, &[waiter.node.get()]), [0]);
 }
 
 // A notified waiter dropped before seeing its notification passes it on.

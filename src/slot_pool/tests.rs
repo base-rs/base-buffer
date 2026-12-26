@@ -416,19 +416,81 @@ fn a_waker_can_drop_a_pending_acquire_of_the_same_pool() {
 }
 
 // A notified waiter that finds its slot taken by another, which acquired
-// without waiting, joins the list again and is woken by the next return.
+// without waiting, joins the list again, and the next return wakes it.
 #[test]
 fn a_notified_waiter_finding_its_slot_taken_waits_again() {
     let pool = SlotPool::new(1, 8).unwrap();
     let lease = pool.try_acquire().unwrap();
-    let mut waiting = pin!(pool.acquire());
-    assert!(block_on(poll_once(waiting.as_mut())).is_none());
+    let woken = Arc::new(AtomicUsize::new(0));
+    let (_, waker) = running({
+        let woken = woken.clone();
+        move || {
+            woken.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut waiting = pending(&pool, &waker);
     drop(lease);
     let taken = pool.try_acquire().unwrap();
-    assert!(block_on(poll_once(waiting.as_mut())).is_none());
+    let (_, again) = running({
+        let woken = woken.clone();
+        move || {
+            woken.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut context = core::task::Context::from_waker(&again);
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
     assert_eq!(flags(&pool), [true]);
     drop(taken);
-    let lease = block_on(waiting);
+    assert_eq!(woken.load(Ordering::Relaxed), 2);
+    let core::task::Poll::Ready(lease) = waiting.as_mut().poll(&mut context) else {
+        panic!("the woken waiter found no slot");
+    };
     assert_eq!(lease.as_ref(), [0; 8]);
+    drop(waiting);
     assert_eq!(flags(&pool), [false]);
+}
+
+// The futures `acquire` returns are `Send` and `Sync`, as they were with
+// `event-listener`.
+#[test]
+fn acquiring_is_send_and_sync() {
+    fn send_and_sync<T: Send + Sync>(_: &T) {}
+    let pool = SlotPool::new(1, 8).unwrap();
+    send_and_sync(&pool.acquire());
+}
+
+// A waker panicking in its drop, when a waiter re-polled through another
+// waker replaces it, leaves the list intact: the unwind drops the waiter,
+// which leaves the list once, and the waiter behind it still gets the slot.
+// The waker's drop first drops a third waiter, so stale neighbours would
+// dangle.
+#[test]
+fn a_waker_panicking_in_its_drop_leaves_the_list_intact() {
+    struct PanicsOnDrop(Mutex<Option<Pending>>);
+    // Never woken: what it tests is its drop.
+    #[allow(clippy::manual_noop_waker)]
+    impl std::task::Wake for PanicsOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            drop(self.0.lock().unwrap().take());
+            panic!("waker dropped");
+        }
+    }
+
+    let pool = SlotPool::new(1, 8).unwrap();
+    let held = pool.try_acquire().unwrap();
+    let behind = pending(&pool, std::task::Waker::noop());
+    let panicking = Arc::new(PanicsOnDrop(Mutex::new(None)));
+    let mut replaced = pending(&pool, &std::task::Waker::from(panicking.clone()));
+    *panicking.0.lock().unwrap() = Some(pending(&pool, std::task::Waker::noop()));
+    drop(panicking);
+    let mut context = core::task::Context::from_waker(std::task::Waker::noop());
+    let polled = catch_unwind(AssertUnwindSafe(|| replaced.as_mut().poll(&mut context)));
+    assert!(polled.is_err());
+    drop(replaced);
+    drop(held);
+    let lease = block_on(behind);
+    assert_eq!(lease.as_ref(), [0; 8]);
 }
