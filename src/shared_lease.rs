@@ -9,7 +9,7 @@ use core::{
 
 /// A shared claim on a pool slot: an immutable pool-backed chunk. Cloning or retaining a range shares its existing allocation; the slot returns to the pool when the last of its holders is dropped, the final view or the lease the views were split from. Views keep the backing slab alive even after the pool is dropped, so parsers may choose to copy unusually long-lived fragments.
 ///
-/// Drop a shared lease in task context, never in an interrupt handler, in every build: dropping the last holder of a slot may wake a waiter, which runs its waker, arbitrary executor code. A handler records what completed, and a polled task drops the leases. A waker the pool wakes only schedules its task, returning no slot of the pool, and polling or dropping none of its pending `acquire`s, within `wake`. See [`SlotPool`](crate::SlotPool).
+/// Drop a shared lease in task context, never in an interrupt handler, in every build: dropping the last holder of a slot may wake a waiter, which runs its waker, arbitrary executor code. A handler records what completed, and a polled task drops the leases. See [`SlotPool`](crate::SlotPool).
 pub struct SharedLease {
     slab: NonNull<Slab>,
     index: usize,
