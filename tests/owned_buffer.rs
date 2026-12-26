@@ -1,0 +1,322 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! Owned buffers: a unique window with room around it, framed in place,
+//! split into disjoint windows, frozen without a copy, and unique again for
+//! the last holder.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use base_buffer::{
+    BufferList, Class, Heap, IoBuf, IoBufMut, Layer, OwnedBuffer, Provider, ReceiveBuffer, Reserve,
+    SharedBuffer, SlotPool, StreamBuffer,
+};
+
+fn filled(headroom: usize, bytes: &[u8]) -> OwnedBuffer {
+    let mut buffer = OwnedBuffer::with_room(headroom, bytes.len());
+    buffer.tail_mut()[..bytes.len()].copy_from_slice(bytes);
+    buffer.filled(bytes.len());
+    buffer
+}
+
+#[test]
+fn a_window_grows_into_its_room_and_gives_it_back() {
+    // A block's whole units: 4 and 12 bytes fill two of 8.
+    let mut buffer = OwnedBuffer::with_room(4, 12);
+    assert!(buffer.is_empty());
+    assert_eq!((buffer.headroom(), buffer.tailroom()), (4, 12));
+    assert!(buffer.tail_mut().iter().all(|&byte| byte == 0));
+    buffer.tail_mut()[..3].copy_from_slice(b"abc");
+    buffer.filled(3);
+    assert_eq!(buffer.data(), b"abc");
+    buffer.prepend(2).unwrap().copy_from_slice(b"<<");
+    buffer.append(2).unwrap().copy_from_slice(b">>");
+    assert_eq!(buffer.data(), b"<<abc>>");
+    assert_eq!(
+        (buffer.headroom(), buffer.tailroom(), buffer.len()),
+        (2, 7, 7)
+    );
+    // Without the room, nothing changes, for the caller to frame apart.
+    assert!(buffer.prepend(3).is_none());
+    assert!(buffer.append(8).is_none());
+    assert_eq!(buffer.data(), b"<<abc>>");
+    // Reading the framing off gives it back to the room.
+    buffer.consume(2);
+    buffer.trim(2);
+    assert_eq!(buffer.data(), b"abc");
+    assert_eq!((buffer.headroom(), buffer.tailroom()), (4, 9));
+    buffer.data_mut()[0] = b'A';
+    buffer.truncate(1);
+    assert_eq!(buffer.as_ref(), b"A");
+    assert_eq!(buffer.as_mut(), b"A");
+    assert_eq!(buffer.class(), Class::Abundant);
+    assert!(format!("{buffer:?}").contains("headroom: 4"));
+    // Past the window or the room, it panics, changing nothing.
+    for change in [
+        (|buffer: &mut OwnedBuffer| buffer.filled(12)) as fn(&mut OwnedBuffer),
+        |buffer| buffer.consume(2),
+        |buffer| buffer.trim(2),
+        |buffer| buffer.truncate(2),
+        |buffer| drop(buffer.split_to(2)),
+    ] {
+        assert!(catch_unwind(AssertUnwindSafe(|| change(&mut buffer))).is_err());
+        assert_eq!(buffer.data(), b"A");
+    }
+}
+
+#[test]
+fn an_empty_buffer_holds_nothing() {
+    let mut buffer = OwnedBuffer::default();
+    assert!(buffer.is_empty() && buffer.tail_mut().is_empty());
+    assert_eq!((buffer.headroom(), buffer.tailroom()), (0, 0));
+    assert!(buffer.prepend(1).is_none() && buffer.append(1).is_none());
+    assert!(buffer.split_to(0).is_empty());
+    assert!(buffer.share().is_empty());
+    assert!(catch_unwind(|| OwnedBuffer::with_room(usize::MAX, 1)).is_err());
+}
+
+#[test]
+fn split_windows_are_disjoint_and_each_writable() {
+    let mut back = filled(2, b"headbody");
+    let mut front = back.split_to(4);
+    assert_eq!((front.data(), back.data()), (&b"head"[..], &b"body"[..]));
+    // The front keeps the headroom; neither has room into the other.
+    assert_eq!((front.headroom(), front.tailroom()), (2, 0));
+    assert_eq!(back.headroom(), 0);
+    front.data_mut().make_ascii_uppercase();
+    back.data_mut().fill(b'.');
+    front.prepend(2).unwrap().copy_from_slice(b"[[");
+    assert_eq!((front.data(), back.data()), (&b"[[HEAD"[..], &b"...."[..]));
+    // Shared, they keep one storage alive.
+    let shared = front.share();
+    drop(back);
+    assert_eq!(shared, &b"[[HEAD"[..]);
+}
+
+#[test]
+fn sharing_freezes_the_window_in_place() {
+    let buffer = filled(0, b"frozen");
+    let address = buffer.data().as_ptr();
+    let shared = buffer.share();
+    assert_eq!(shared.as_ptr(), address);
+    assert_eq!(shared, &b"frozen"[..]);
+    assert_eq!(shared.class(), Class::Abundant);
+}
+
+#[test]
+fn the_last_holder_writes_again() {
+    // A heap block, once its other holders are gone, without room, since
+    // a stream buffer leaves its room uninitialized.
+    let shared = filled(4, b"block").share();
+    let other = shared.clone();
+    let shared = shared.try_unique().unwrap_err();
+    drop(other);
+    let mut unique = shared.try_unique().unwrap();
+    unique.data_mut()[0] = b'B';
+    assert_eq!(unique.data(), b"Block");
+    assert_eq!((unique.headroom(), unique.tailroom()), (0, 0));
+    // A piece a stream buffer shared, once the buffer is gone.
+    let mut buffer = StreamBuffer::with_read_size(4096);
+    buffer.extend(&[7; 4096]);
+    let piece = buffer.take_front(4096);
+    let piece = piece.try_unique().unwrap_err();
+    drop(buffer);
+    assert!(piece.try_unique().is_ok());
+    // A vector given as data, with its own bytes around the window as room.
+    let vector = SharedBuffer::from(b"0123456789".to_vec());
+    let window = vector.range(2..5);
+    let window = window.try_unique().unwrap_err();
+    drop(vector);
+    let mut unique = window.try_unique().unwrap();
+    assert_eq!((unique.headroom(), unique.tailroom()), (2, 5));
+    unique.prepend(2).unwrap().copy_from_slice(b"ab");
+    assert_eq!(unique.data(), b"ab234");
+    // Static and foreign bytes are never written.
+    assert!(SharedBuffer::from_static(b"static").try_unique().is_err());
+    let foreign = SharedBuffer::from_owner(std::sync::Arc::new(String::from("foreign")));
+    assert!(foreign.try_unique().is_err());
+    let slice: std::sync::Arc<[u8]> = std::sync::Arc::from(&b"slice"[..]);
+    assert!(SharedBuffer::from(slice).try_unique().is_err());
+}
+
+#[test]
+fn a_pool_slot_is_unique_again_with_all_its_room() {
+    let pool = SlotPool::new(2, 64).unwrap();
+    let mut lease = pool.try_acquire().unwrap();
+    lease.as_mut()[..4].copy_from_slice(b"slot");
+    lease.truncate(4);
+    let buffer = OwnedBuffer::from(lease);
+    assert_eq!(buffer.data(), b"slot");
+    assert_eq!((buffer.headroom(), buffer.tailroom()), (0, 60));
+    assert_eq!(buffer.class(), Class::Bounded);
+    let mut back = buffer.share();
+    let front = back.split_to(1);
+    let back = back.try_unique().unwrap_err();
+    drop(front);
+    let mut unique = back.try_unique().unwrap();
+    assert_eq!(unique.data(), b"lot");
+    assert_eq!((unique.headroom(), unique.tailroom()), (1, 60));
+    unique.prepend(1).unwrap()[0] = b'S';
+    assert_eq!(unique.data(), b"Slot");
+    // The slot returns to its pool with its last holder.
+    let other = pool.try_acquire().unwrap();
+    assert!(pool.try_acquire().is_none());
+    drop(unique);
+    assert!(pool.try_acquire().is_some());
+    drop(other);
+    // A lease with views split from its front gives them no room.
+    let mut lease = pool.try_acquire().unwrap();
+    let view = lease.split_to(8);
+    let buffer = OwnedBuffer::from(lease);
+    assert_eq!(
+        (buffer.headroom(), buffer.len(), buffer.tailroom()),
+        (0, 56, 0)
+    );
+    drop((view, buffer));
+    assert!(pool.try_acquire().is_some());
+}
+
+#[test]
+fn kept_data_shares_its_storage_by_size_and_class() {
+    // Abundant storage by size.
+    let large = filled(0, &[1; 1024]).share();
+    let address = large.as_ptr();
+    assert_eq!(large.clone().keep().as_ptr(), address);
+    assert_ne!(large.range(..64).keep().as_ptr(), address);
+    // A pool's slot, by size while the pool has a slot free, and copied when
+    // it has none.
+    let pool = SlotPool::new(2, 64).unwrap();
+    let mut lease = pool.try_acquire().unwrap();
+    lease.as_mut().fill(2);
+    let slot = SharedBuffer::from(lease.freeze());
+    let address = slot.as_ptr();
+    assert_eq!(slot.clone().keep().as_ptr(), address);
+    assert_ne!(slot.range(..8).keep().as_ptr(), address);
+    let held = pool.try_acquire().unwrap();
+    let copied = slot.clone().keep();
+    assert_ne!(copied.as_ptr(), address);
+    assert_eq!(copied, slot);
+    assert_eq!(copied.class(), Class::Abundant);
+    drop(held);
+    // Static and given bytes are kept as they are.
+    let given = SharedBuffer::from(vec![3; 16]);
+    assert_eq!(given.range(..1).keep().as_ptr(), given.as_ptr());
+}
+
+#[test]
+fn a_vector_is_a_window_without_room() {
+    let mut buffer = OwnedBuffer::from(b"vector".to_vec());
+    assert_eq!((buffer.headroom(), buffer.tailroom()), (0, 0));
+    buffer.data_mut()[0] = b'V';
+    assert_eq!(buffer.share(), &b"Vector"[..]);
+}
+
+#[test]
+fn an_owned_buffer_is_stable_storage_for_owned_io() {
+    fn owned<B: IoBufMut + ReceiveBuffer>(mut buffer: B) -> B::Frozen {
+        let address = buffer.as_mut().as_ptr();
+        // Moved, as an operation's future moves its buffer.
+        let mut moved = Box::new(buffer);
+        assert_eq!(AsRef::<[u8]>::as_ref(&*moved).as_ptr(), address);
+        AsMut::<[u8]>::as_mut(&mut *moved)[..2].copy_from_slice(b"ok");
+        moved.truncate(2);
+        moved.freeze()
+    }
+    let mut buffer = OwnedBuffer::with_capacity(8);
+    buffer.filled(8);
+    assert_eq!(owned(buffer), &b"ok"[..]);
+    let slice = filled(0, b"slice").slice(1..3);
+    assert_eq!(slice.as_ref(), b"li");
+}
+
+#[test]
+fn reserves_add_each_layers_room_and_take_the_smaller_unit() {
+    assert_eq!(Reserve::default(), Reserve::NONE);
+    let device = Reserve {
+        headroom: 12,
+        tailroom: 0,
+        unit: 1514,
+    };
+    let tls = device.above(5, 17, 16 * 1024);
+    assert_eq!(
+        tls,
+        Reserve {
+            headroom: 17,
+            tailroom: 17,
+            unit: 1492
+        }
+    );
+    // Over no reserve, the layer's own unit; room never overflows.
+    assert_eq!(Reserve::NONE.above(5, 17, 1024).unit, 1024);
+    let huge = Reserve::NONE.above(usize::MAX, usize::MAX, 1);
+    assert_eq!(
+        (huge.headroom, huge.tailroom, huge.unit),
+        (usize::MAX, usize::MAX, 0)
+    );
+    assert_eq!(device.above(2000, 0, 100).unit, 0);
+}
+
+#[test]
+fn providers_hand_out_segments_with_their_room() {
+    assert_eq!(Heap.reserve(), Reserve::NONE);
+    let segment = Heap.allocate(10).unwrap();
+    assert!(segment.is_empty() && segment.tailroom() >= 10);
+    // A pool's slot, when the payload fits in one and one is free.
+    let pool = SlotPool::new(1, 64).unwrap();
+    assert_eq!(pool.reserve(), Reserve::NONE);
+    assert!(pool.allocate(65).is_none());
+    let segment = pool.allocate(64).unwrap();
+    assert_eq!((segment.len(), segment.tailroom()), (0, 64));
+    assert_eq!(segment.class(), Class::Bounded);
+    assert!(pool.allocate(1).is_none());
+    drop(segment);
+    // Layers over a pool, through a reference, too.
+    let layer = Layer::new(&pool, 2, 4, 32);
+    assert_eq!(layer.reserve().headroom, 2);
+    assert_eq!(layer.reserve().unit, 32);
+    assert_eq!(layer.below().buffer_size(), 64);
+    let mut segment = layer.allocate(8).unwrap();
+    assert_eq!((segment.headroom(), segment.tailroom()), (2, 62));
+    segment.append(8).unwrap().fill(1);
+    segment.prepend(2).unwrap().fill(0);
+    assert_eq!(segment.len(), 10);
+    assert!(layer.allocate(usize::MAX).is_none());
+    assert!(layer.allocate(60).is_none());
+}
+
+// The room each layer declares, framing a payload in place: a transport's
+// 12 bytes before and 126 after, then TLS's 5 and 17, then a frame header.
+#[test]
+fn stacked_layers_frame_one_segment_in_place() {
+    struct Transport;
+    impl Provider for Transport {
+        fn reserve(&self) -> Reserve {
+            Reserve {
+                headroom: 12,
+                tailroom: 126,
+                unit: 65_535,
+            }
+        }
+        fn allocate(&self, payload: usize) -> Option<OwnedBuffer> {
+            Some(OwnedBuffer::with_room(12, payload + 126))
+        }
+    }
+    let tls = Layer::new(Transport, 5, 17, 16 * 1024);
+    for (header, payload) in [(2, 125), (4, 1000), (10, 16_000), (9, 1024)] {
+        let framing = Layer::new(&tls, header, 0, usize::MAX);
+        assert_eq!(framing.reserve().headroom, 12 + 5 + header);
+        let mut segment = framing.allocate(payload).unwrap();
+        segment.append(payload).unwrap().fill(b'p');
+        segment.prepend(header).unwrap().fill(b'h');
+        segment.prepend(5).unwrap().fill(b't');
+        segment.append(17).unwrap().fill(b'm');
+        segment.prepend(12).unwrap().fill(b'd');
+        assert!(segment.tailroom() >= 126);
+        assert_eq!(segment.headroom(), 0);
+        assert_eq!(segment.len(), 12 + 5 + header + payload + 17);
+        // One segment, added to a list as one.
+        let mut list = BufferList::new();
+        list.push(segment.share());
+        assert_eq!(list.count(), 1);
+    }
+}

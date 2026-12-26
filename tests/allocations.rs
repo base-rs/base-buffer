@@ -70,6 +70,17 @@ fn a_list_is_no_larger_than_a_stream_buffer_and_a_list_of_shared_segments() {
 }
 
 #[test]
+fn a_shared_buffer_is_six_words() {
+    // An owner of two words, the address and the length: smaller than the
+    // eight words it was before storage was held as kinds behind one owner.
+    assert_eq!(std::mem::size_of::<SharedBuffer>(), 6 * size_of::<usize>());
+    assert_eq!(
+        std::mem::size_of::<Option<SharedBuffer>>(),
+        std::mem::size_of::<SharedBuffer>()
+    );
+}
+
+#[test]
 fn headers_before_shared_payloads_allocate_nothing() {
     let payload = SharedBuffer::from(vec![7u8; 4096]);
     let more = SharedBuffer::from(vec![8u8; 70_000]);

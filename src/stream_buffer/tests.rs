@@ -503,7 +503,7 @@ fn model_check(seed: u64, steps: usize, pool: Option<SlotPool>) {
             .collect()
     };
     for _ in 0..steps {
-        match random.below(11) {
+        match random.below(13) {
             0 => {
                 let data = fresh(random.below(2 * R));
                 read(&mut buffer, &data);
@@ -561,6 +561,35 @@ fn model_check(seed: u64, steps: usize, pool: Option<SlotPool>) {
                 model.clear();
             }
             8 => buffer.reserve(random.below(3 * R)),
+            11 => {
+                // A loan split in two, each part a loan of its own, which
+                // restores by copy.
+                if let Some(mut loan) = loans.pop() {
+                    let at = random.below(loan.len() + 1);
+                    let front = loan.split_to(at);
+                    loans.push(front);
+                    loans.push(loan);
+                }
+            }
+            12 => {
+                // A loan frozen in place and kept, as a completed read's data
+                // handed on; or unique again once kept no more.
+                if let Some(loan) = loans.pop() {
+                    let expected = loan.data().to_vec();
+                    let shared = loan.share();
+                    assert_eq!(shared, expected);
+                    // The buffer, or a split part, may hold the storage
+                    // too, and then it stays shared.
+                    match shared.try_unique() {
+                        Ok(unique) if random.below(2) == 0 => {
+                            assert_eq!(unique.data(), &expected[..]);
+                            loans.push(unique);
+                        }
+                        Ok(unique) => held.push((unique.share(), expected)),
+                        Err(shared) => held.push((shared, expected)),
+                    }
+                }
+            }
             9 => {
                 // A vector, with spare capacity or not, taken as storage when
                 // the buffer is empty.

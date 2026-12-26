@@ -364,6 +364,31 @@ fn a_waker_can_return_a_slot_of_the_same_pool() {
     assert!(returned);
 }
 
+// A slot returned through the provider table, by the last holder of views
+// of it or of an owned buffer over it, wakes a waiter the same way, and the
+// waker can return another slot through the table within `wake`.
+#[test]
+fn a_waker_can_return_a_slot_held_as_shared_or_owned_storage() {
+    let returned = finishes(|| {
+        let pool = &SlotPool::new(2, 8).unwrap();
+        let mut first = pool.try_acquire().unwrap();
+        first.as_mut().fill(1);
+        let first = crate::SharedBuffer::from(first.freeze());
+        let view = first.range(2..4);
+        drop(first);
+        let second = crate::OwnedBuffer::from(pool.try_acquire().unwrap());
+        let (_, waker) = running(move || drop(second));
+        let woken = pending(pool, &waker);
+        let other = pending(pool, std::task::Waker::noop());
+        // The view is the slot's last holder.
+        drop(view);
+        let leases = (block_on(woken), block_on(other));
+        drop(leases);
+        pool.try_acquire().is_some()
+    });
+    assert!(returned);
+}
+
 // The waker can poll its own pending acquisition to completion within
 // `wake`, as an executor running the task inline does.
 #[test]
