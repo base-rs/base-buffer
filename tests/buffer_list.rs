@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_buffer::{BufferList, SharedBuffer, StreamBuffer};
+use base_buffer::{BufferList, Held, SharedBuffer, StreamBuffer};
 use base_buffer::{IoBufSequence, SlotPool};
 #[cfg(feature = "std")]
 use std::io::IoSlice;
@@ -17,11 +17,11 @@ fn list(pieces: &[&'static [u8]]) -> BufferList {
 #[test]
 fn a_list_keeps_its_segments_in_order_and_drops_empty_ones() {
     let mut list = list(&[b"ab", b"", b"cde"]);
-    assert_eq!((list.len(), list.count()), (5, 2));
+    assert_eq!((list.len(), list.segments().len()), (5, 2));
     list.push(SharedBuffer::default());
     Extend::extend(&mut list, [SharedBuffer::from(b"f".to_vec())]);
     let bytes: Vec<u8> = list
-        .iter()
+        .segments()
         .flat_map(|segment| segment.iter().copied())
         .collect();
     assert_eq!(bytes, b"abcdef");
@@ -29,7 +29,7 @@ fn a_list_keeps_its_segments_in_order_and_drops_empty_ones() {
     assert_eq!((&list).into_iter().count(), 3);
     assert_eq!(
         format!("{list:?}"),
-        format!("{:?}", list.iter().collect::<Vec<_>>())
+        format!("{:?}", list.segments().collect::<Vec<_>>())
     );
     list.clear();
     assert!(list.is_empty() && list.front().is_none());
@@ -42,7 +42,7 @@ fn advancing_crosses_segments() {
     list.advance(3);
     assert_eq!(list.front().unwrap(), b"de");
     list.advance(2);
-    assert_eq!((list.len(), list.count()), (1, 1));
+    assert_eq!((list.len(), list.segments().len()), (1, 1));
     list.advance(0);
     list.advance(1);
     assert!(list.is_empty());
@@ -59,11 +59,11 @@ fn advancing_crosses_segments() {
 fn clearing_a_long_list_keeps_it_usable() {
     // More segments than a cleared list keeps room for.
     let mut list: BufferList = (0..32).map(|_| SharedBuffer::from_static(b"x")).collect();
-    assert_eq!(list.count(), 32);
+    assert_eq!(list.segments().len(), 32);
     list.clear();
     assert!(list.is_empty());
     list.push(SharedBuffer::from_static(b"y"));
-    assert_eq!((list.len(), list.count()), (1, 1));
+    assert_eq!((list.len(), list.segments().len()), (1, 1));
 }
 
 #[test]
@@ -124,9 +124,9 @@ fn small_parts_of_pool_slots_are_copied() {
     // With a slot free, so that the rest is shared rather than copied, by
     // the scarcity rule.
     let pool = SlotPool::new(2, 4096).unwrap();
-    let frozen = pool.try_acquire().unwrap().freeze();
+    let frozen = pool.try_acquire().unwrap().share();
     let mut list = BufferList::new();
-    list.push(SharedBuffer::from(frozen.clone()));
+    list.push(frozen.clone());
     let small = list.take_front(10).unwrap();
     assert_ne!(small.as_ptr(), frozen.as_ref().as_ptr());
     let rest = list.take_front(usize::MAX).unwrap();
@@ -142,7 +142,7 @@ fn small_parts_of_pool_slots_are_copied() {
 fn the_segments_iterate_from_either_end() {
     fn assert_fused<I: std::iter::FusedIterator>(_: &I) {}
     let list = list(&[b"a", b"bc", b"def"]);
-    let mut segments = list.iter();
+    let mut segments = list.segments();
     assert_fused(&segments);
     assert_eq!(segments.len(), 3);
     assert_eq!(segments.next_back().unwrap(), b"def");
@@ -151,11 +151,11 @@ fn the_segments_iterate_from_either_end() {
     assert_eq!(segments.next_back().unwrap(), b"bc");
     assert_eq!((segments.next(), segments.next_back()), (None, None));
     assert_eq!(segments.size_hint(), (0, Some(0)));
-    let reversed: Vec<&[u8]> = list.iter().rev().collect();
+    let reversed: Vec<&[u8]> = list.segments().rev().collect();
     assert_eq!(reversed, [&b"def"[..], b"bc", b"a"]);
     // One segment, kept inline, from the back.
     let one = crate::list(&[b"only"]);
-    assert_eq!(one.iter().next_back().unwrap(), b"only");
+    assert_eq!(one.segments().next_back().unwrap(), b"only");
 }
 
 #[test]
@@ -211,14 +211,20 @@ static MORE: [u8; 2048] = [b'm'; 2048];
 #[test]
 fn own_data_stays_where_it_is_written_among_shared_segments() {
     let mut list = BufferList::new();
-    assert_eq!(list.data(), b"");
+    assert_eq!(list.front().unwrap_or_default(), b"");
     assert_eq!(list.segments().count(), 0);
     list.extend(b"head");
-    let address = list.data().as_ptr();
+    let address = list.front().unwrap_or_default().as_ptr();
     list.give(SharedBuffer::from_static(&LARGE));
     // In place, a slice of its own, before the shared data.
     assert_eq!(segments(&list), [b"head".to_vec(), LARGE.to_vec()]);
-    assert_eq!((list.data(), list.data().as_ptr()), (&b"head"[..], address));
+    assert_eq!(
+        (
+            list.front().unwrap_or_default(),
+            list.front().unwrap_or_default().as_ptr()
+        ),
+        (&b"head"[..], address)
+    );
     // Between shared segments and after the last, in place too.
     list.extend(b"between");
     list.give(SharedBuffer::from_static(&MORE));
@@ -231,7 +237,10 @@ fn own_data_stays_where_it_is_written_among_shared_segments() {
         b"tail".to_vec(),
     ];
     assert_eq!(segments(&list), expected);
-    assert_eq!((list.len(), list.count()), (4 + 2048 + 7 + 2048 + 4, 5));
+    assert_eq!(
+        (list.len(), list.segments().len()),
+        (4 + 2048 + 7 + 2048 + 4, 5)
+    );
     assert_eq!(list.front().unwrap(), b"head");
     let backwards: Vec<Vec<u8>> = list.segments().rev().map(<[u8]>::to_vec).collect();
     assert_eq!(
@@ -247,21 +256,21 @@ fn own_data_stays_where_it_is_written_among_shared_segments() {
     }
     assert_eq!(
         format!("{list:?}"),
-        format!("{:?}", list.iter().collect::<Vec<_>>())
+        format!("{:?}", list.segments().collect::<Vec<_>>())
     );
-    let mut iterator = list.iter();
+    let mut iterator = list.segments();
     iterator.next();
     assert!(format!("{iterator:?}").contains("Own(7)"));
     // Consumed across all of them, in order.
     list.advance(2);
-    assert_eq!(list.data(), b"ad");
+    assert_eq!(list.front().unwrap_or_default(), b"ad");
     assert_eq!(list.take_front(1).unwrap(), b"a"[..]);
     assert_eq!(list.take_front(100).unwrap(), b"d"[..]);
-    assert_eq!(list.data(), LARGE);
+    assert_eq!(list.front().unwrap_or_default(), LARGE);
     list.advance(2048 + 3);
-    assert_eq!(list.data(), b"ween");
+    assert_eq!(list.front().unwrap_or_default(), b"ween");
     list.advance(4);
-    assert_eq!(list.data(), MORE);
+    assert_eq!(list.front().unwrap_or_default(), MORE);
     assert_eq!(list.take_front(2048).unwrap(), MORE[..]);
     assert_eq!(segments(&list), [b"tail".to_vec()]);
     list.advance(4);
@@ -275,7 +284,7 @@ fn own_data_stays_where_it_is_written_among_shared_segments() {
     assert_eq!(segments(&list), [b"s".to_vec()]);
     // Pushed whatever its size, not copied; empty, not kept.
     list.push(SharedBuffer::from_static(b""));
-    assert_eq!(list.count(), 1);
+    assert_eq!(list.segments().len(), 1);
 }
 
 #[test]
@@ -339,7 +348,7 @@ fn mutable_data_gathers_in_order() {
         list.give(SharedBuffer::from_static(&MORE));
         list.extend(after);
         let gathered = [&b"head"[..], &LARGE, b"mid", &MORE, after].concat();
-        assert_eq!(list.data_mut(), &gathered[..]);
+        assert_eq!(list.make_contiguous(), &gathered[..]);
         assert_eq!(segments(&list), [gathered]);
     }
     // Own data before the shared data alone stays in place, with room after
@@ -347,16 +356,19 @@ fn mutable_data_gathers_in_order() {
     let mut list = BufferList::new();
     assert!(list.spare_up_to(usize::MAX).len() >= 4 + 2 * 2048);
     list.extend(b"head");
-    let address = list.data().as_ptr();
+    let address = list.front().unwrap_or_default().as_ptr();
     list.give(SharedBuffer::from_static(&LARGE));
     list.give(SharedBuffer::from_static(&MORE));
-    assert_eq!(list.data_mut().as_ptr(), address);
-    assert_eq!(list.data(), [&b"head"[..], &LARGE, &MORE].concat());
+    assert_eq!(list.make_contiguous().as_ptr(), address);
+    assert_eq!(
+        list.front().unwrap_or_default(),
+        [&b"head"[..], &LARGE, &MORE].concat()
+    );
     // Own data alone is changed in place.
     let mut list = BufferList::with_read_size(4);
     list.extend(b"abcd");
-    list.data_mut().make_ascii_uppercase();
-    assert_eq!(list.data(), b"ABCD");
+    list.make_contiguous().make_ascii_uppercase();
+    assert_eq!(list.front().unwrap_or_default(), b"ABCD");
 }
 
 #[test]
@@ -366,9 +378,9 @@ fn small_given_pieces_are_copied_and_large_ones_kept() {
     list.give(SharedBuffer::from_static(b"copied "));
     assert_eq!(segments(&list), [b"own copied ".to_vec()]);
     list.give(SharedBuffer::from_static(&[b'k'; 1024]));
-    assert_eq!(list.count(), 1);
+    assert_eq!(list.segments().len(), 1);
     list.give(SharedBuffer::from_static(&LARGE));
-    assert_eq!(list.count(), 2);
+    assert_eq!(list.segments().len(), 2);
     // A read size below 1 KiB bounds what is copied.
     let mut list = BufferList::with_read_size(4);
     list.give(SharedBuffer::from_static(b"four"));
@@ -384,7 +396,7 @@ fn small_given_pieces_are_copied_and_large_ones_kept() {
     assert_eq!(pieces[1..], [block.as_ptr(), block[100..].as_ptr()]);
     assert_eq!(list.len(), 10 + 4096 + 2900);
     // From shared data or a vector, one segment whatever its length.
-    assert_eq!(BufferList::from(b"ab".to_vec()).count(), 1);
+    assert_eq!(BufferList::from(b"ab".to_vec()).segments().len(), 1);
     assert!(BufferList::default().is_empty());
     let pooled = BufferList::new().with_provider(SlotPool::new(1, 64).unwrap());
     assert!(pooled.is_empty());
@@ -397,6 +409,135 @@ fn advancing_past_the_data_panics() {
     let mut list = BufferList::new();
     list.extend(b"ab");
     assert!(catch_unwind(AssertUnwindSafe(|| list.advance(3))).is_err());
+}
+
+// Own data before, between and after shared segments, with the bytes it
+// holds in order.
+fn mixed() -> (BufferList, Vec<u8>) {
+    let mut list = BufferList::new();
+    list.extend(b"ab");
+    list.push(SharedBuffer::from_static(b"XYZ"));
+    list.extend(b"cd");
+    list.push(SharedBuffer::from_static(b"UV"));
+    list.extend(b"ef");
+    (list, b"abXYZcdUVef".to_vec())
+}
+
+#[test]
+fn truncating_keeps_the_front_across_segments() {
+    let (whole, model) = mixed();
+    assert_eq!(whole.segments().len(), 5);
+    for length in 0..=model.len() + 1 {
+        let (mut list, mut model) = mixed();
+        list.truncate(length);
+        model.truncate(length);
+        assert_eq!(segments(&list).concat(), model, "at {length}");
+        assert_eq!(list.len(), model.len());
+        assert!(list.segments().all(|segment| !segment.is_empty()));
+        // What is added after it follows it, in order.
+        list.extend(b"!");
+        list.push(SharedBuffer::from_static(b"S"));
+        list.extend(b"?");
+        model.extend(b"!S?");
+        assert_eq!(segments(&list).concat(), model, "at {length}");
+        assert_eq!(list.make_contiguous(), &model[..]);
+    }
+    // Own data alone, and a list over a long queue that empties.
+    let mut list = BufferList::new();
+    list.extend(b"own");
+    list.truncate(1);
+    assert_eq!(list.front(), Some(&b"o"[..]));
+    let mut list = BufferList::new();
+    for _ in 0..64 {
+        list.extend(b"h");
+        list.push(SharedBuffer::from_static(b"payload"));
+    }
+    list.truncate(1);
+    assert_eq!(segments(&list), [b"h".to_vec()]);
+    list.truncate(0);
+    assert!(list.is_empty() && list.front().is_none());
+}
+
+#[test]
+fn held_bytes_are_written_in_place_wherever_they_lie() {
+    let mut list = BufferList::new();
+    list.extend(b"a");
+    let before = list.hold(2);
+    list.push(SharedBuffer::from_static(b"XYZ"));
+    let between = list.hold(3);
+    list.push(SharedBuffer::from_static(b"UV"));
+    let after = list.hold(1);
+    // Small given data is copied after it, in order.
+    list.give(SharedBuffer::from_static(b"small"));
+    assert_eq!((before.size(), between.size(), after.size()), (2, 3, 1));
+    assert_eq!(list.held_mut(before), [0, 0]);
+    list.held_mut(before).copy_from_slice(b"BB");
+    list.held_mut(between).copy_from_slice(b"CCC");
+    list.held_mut(after).copy_from_slice(b"D");
+    assert_eq!(
+        segments(&list),
+        [&b"aBB"[..], b"XYZ", b"CCC", b"UV", b"Dsmall"]
+    );
+    // Consuming the data before it leaves it found; consuming it does not.
+    list.advance(1);
+    list.held_mut(before)[0] = b'b';
+    assert_eq!(list.front(), Some(&b"bB"[..]));
+    list.advance(1);
+    assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(before).len())).is_err());
+    list.advance(1 + 3);
+    list.held_mut(between).copy_from_slice(b"ccc");
+    assert_eq!(list.take_front(1).as_deref(), Some(&b"c"[..]));
+    assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(between).len())).is_err());
+    list.held_mut(after)[0] = b'd';
+    assert_eq!(segments(&list).concat(), b"ccUVdsmall");
+    // Truncated away, it is no longer found.
+    let held = list.hold(4);
+    list.truncate(list.len() - 4);
+    assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(held).len())).is_err());
+    assert_eq!(segments(&list).concat(), b"ccUVdsmall");
+    // Cleared, nor is any.
+    list.clear();
+    assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(after).len())).is_err());
+    // Nor one of another list.
+    let mut other = BufferList::new();
+    let foreign = other.hold(2);
+    let mut list = BufferList::new();
+    assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(foreign).len())).is_err());
+}
+
+#[test]
+fn settling_or_gathering_moves_held_bytes_before_shared_data_out() {
+    // The own storage reached: held bytes after the last shared segment
+    // stay found, and those before it are moved out.
+    let mut list = BufferList::new();
+    let before = list.hold(1);
+    list.push(SharedBuffer::from_static(b"XYZ"));
+    let between = list.hold(1);
+    list.push(SharedBuffer::from_static(b"UV"));
+    let after = list.hold(1);
+    list.own_mut().extend(b"!");
+    for held in [before, between] {
+        assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(held).len())).is_err());
+    }
+    list.held_mut(after)[0] = b'a';
+    assert_eq!(segments(&list).concat(), b"\0XYZ\0UVa!");
+    // Made one slice with all the own data before the shared data, the own
+    // data stays in place, and its held bytes found.
+    let mut list = BufferList::new();
+    let front = list.hold(2);
+    list.push(SharedBuffer::from_static(b"XYZ"));
+    list.make_contiguous();
+    list.held_mut(front).copy_from_slice(b"ok");
+    assert_eq!(list.front(), Some(&b"okXYZ"[..]));
+    // With own data after a shared segment, every held byte moves.
+    let mut list = BufferList::new();
+    let front = list.hold(1);
+    list.push(SharedBuffer::from_static(b"XYZ"));
+    let back = list.hold(1);
+    list.make_contiguous();
+    for held in [front, back] {
+        assert!(catch_unwind(AssertUnwindSafe(|| list.held_mut(held).len())).is_err());
+    }
 }
 
 #[test]
@@ -413,8 +554,12 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
     for _ in 0..300 {
         let mut list = BufferList::new();
         let mut model: Vec<u8> = Vec::new();
+        // The bytes held, where they start counted from the model's first
+        // byte ever, and whether they must still be found.
+        let mut holds: Vec<(Held, usize, bool)> = Vec::new();
+        let mut consumed = 0;
         for _ in 0..50 {
-            match next(10) {
+            match next(12) {
                 0 | 1 => {
                     let bytes: Vec<u8> = (0..1 + next(12)).map(|_| next(256) as u8).collect();
                     list.extend(&bytes);
@@ -440,6 +585,7 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
                     let n = next(model.len() + 1);
                     list.advance(n);
                     model.drain(..n);
+                    consumed += n;
                 }
                 5 => {
                     let limit = next(model.len() + 2);
@@ -448,6 +594,7 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
                             assert!(!piece.is_empty() && piece.len() <= limit);
                             assert_eq!(piece[..], model[..piece.len()]);
                             model.drain(..piece.len());
+                            consumed += piece.len();
                         }
                         None => assert!(limit == 0 || model.is_empty()),
                     }
@@ -456,6 +603,7 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
                     let bytes = [next(256) as u8; 3];
                     list.own_mut().extend(&bytes);
                     model.extend(bytes);
+                    holds.iter_mut().for_each(|hold| hold.2 = false);
                 }
                 7 => {
                     let room = list.spare_up_to(5);
@@ -464,15 +612,51 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
                     list.filled(n);
                     model.extend(std::iter::repeat_n(9, n));
                 }
-                8 => assert_eq!(list.data_mut(), &model[..]),
+                8 => {
+                    assert_eq!(list.make_contiguous(), &model[..]);
+                    holds.iter_mut().for_each(|hold| hold.2 = false);
+                }
+                9 => {
+                    let length = next(model.len() + 2);
+                    list.truncate(length);
+                    model.truncate(length);
+                    // Truncated away, its place is written again later.
+                    holds.retain(|&(held, start, _)| start + held.size() <= consumed + model.len());
+                }
+                10 => {
+                    let held = list.hold(1 + next(4));
+                    holds.push((held, consumed + model.len(), true));
+                    model.extend(std::iter::repeat_n(0, held.size()));
+                }
                 _ => {
                     list.clear();
+                    consumed += model.len();
                     model.clear();
+                    holds.clear();
+                }
+            }
+            // Held bytes are found while they are own data, and are then
+            // the bytes in their place.
+            for &(held, start, sure) in &holds {
+                let found = catch_unwind(AssertUnwindSafe(|| list.held_mut(held).to_vec()));
+                if start < consumed {
+                    assert!(found.is_err());
+                    continue;
+                }
+                let at = start - consumed;
+                match found {
+                    Ok(bytes) => {
+                        assert_eq!(bytes, model[at..at + held.size()]);
+                        let byte = next(256) as u8;
+                        list.held_mut(held).fill(byte);
+                        model[at..at + held.size()].fill(byte);
+                    }
+                    Err(_) => assert!(!sure),
                 }
             }
             assert_eq!(list.len(), model.len());
             // Every segment is found by its index as the walk finds it.
-            let walked: Vec<&[u8]> = list.iter().collect();
+            let walked: Vec<&[u8]> = list.segments().collect();
             assert_eq!(list.buffer_count(), walked.len());
             for (index, segment) in walked.iter().enumerate() {
                 assert_eq!(
@@ -482,14 +666,17 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
             }
             assert_eq!(list.is_empty(), model.is_empty());
             assert!(list.segments().all(|segment| !segment.is_empty()));
-            assert_eq!(list.segments().next().unwrap_or(&[]), list.data());
-            assert_eq!(list.segments().len(), list.count());
+            assert_eq!(
+                list.segments().next().unwrap_or(&[]),
+                list.front().unwrap_or_default()
+            );
+            assert_eq!(list.segments().len(), list.segments().len());
             assert_eq!(segments(&list).concat(), model);
             let mut backwards: Vec<&[u8]> = list.segments().rev().collect();
             backwards.reverse();
             assert_eq!(backwards.concat(), model);
-            let at = next(list.count().max(1));
-            if at < list.count() {
+            let at = next(list.segments().len().max(1));
+            if at < list.segments().len() {
                 assert_eq!(list.buffer(at), list.segments().nth(at).unwrap());
             }
         }

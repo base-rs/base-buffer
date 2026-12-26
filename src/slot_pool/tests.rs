@@ -21,10 +21,21 @@ fn flags(pool: &SlotPool) -> Vec<bool> {
         .collect()
 }
 
+// The last of several holders, which another's drop left alone after it saw
+// them, restores the free slot's count; any other only decrements it.
+#[test]
+fn the_last_of_several_holders_restores_the_free_count() {
+    let readers = AtomicUsize::new(2);
+    assert!(!last_of_several(&readers));
+    assert_eq!(readers.load(Ordering::Relaxed), 1);
+    assert!(last_of_several(&readers));
+    assert_eq!(readers.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn sharing_past_the_reader_limit_panics_and_undoes_its_count() {
     let pool = SlotPool::new(1, 8).unwrap();
-    let shared = pool.try_acquire().unwrap().freeze();
+    let shared = pool.try_acquire().unwrap().share();
     let readers: Vec<_> = (1..COUNT_LIMIT).map(|_| shared.clone()).collect();
     assert!(catch_unwind(AssertUnwindSafe(|| shared.clone())).is_err());
     assert_eq!(
@@ -50,12 +61,12 @@ fn closing_retires_idle_tokens_across_availability_words() {
 }
 
 #[test]
-fn slot_tokens_survive_pool_close_and_all_shared_leases() {
+fn slot_tokens_survive_pool_close_and_all_shared_buffers() {
     let pool = SlotPool::new(3, 8).unwrap();
     let slab = Arc::downgrade(&pool.0.slab);
     let first = pool.try_acquire().unwrap();
-    let shared = pool.try_acquire().unwrap().freeze();
-    let view = shared.view(2..6);
+    let shared = pool.try_acquire().unwrap().share();
+    let view = shared.range(2..6);
     assert_eq!(slab.strong_count(), 4);
     drop(pool);
     assert_eq!(slab.strong_count(), 2);
@@ -68,24 +79,24 @@ fn slot_tokens_survive_pool_close_and_all_shared_leases() {
     assert!(slab.upgrade().is_none());
 }
 
-// A split lease and its views hold one slot claim together, through pool
+// A split buffer and its pieces hold one slot claim together, through pool
 // closure, and the last of them retires it, whichever it is.
 #[test]
-fn split_leases_and_their_views_retire_one_claim_after_pool_close() {
-    for lease_last in [false, true] {
+fn split_buffers_retire_one_claim_after_pool_close() {
+    for buffer_last in [false, true] {
         let pool = SlotPool::new(2, 8).unwrap();
         let slab = Arc::downgrade(&pool.0.slab);
-        let mut lease = pool.try_acquire().unwrap();
-        let view = lease.split_to(3);
+        let mut buffer = pool.try_acquire().unwrap();
+        let view = buffer.split_to(3);
         assert_eq!(pool.0.slab.slots[0].readers.load(Ordering::Relaxed), 2);
         drop(pool);
         assert_eq!(slab.strong_count(), 1);
-        if lease_last {
+        if buffer_last {
             drop(view);
             assert_eq!(slab.strong_count(), 1);
-            drop(lease);
+            drop(buffer);
         } else {
-            drop(lease);
+            drop(buffer);
             assert_eq!(slab.strong_count(), 1);
             thread::spawn(move || drop(view)).join().unwrap();
         }
@@ -99,8 +110,8 @@ fn concurrent_returns_and_pool_close_reclaim_every_token() {
         let pool = SlotPool::new(8, 8).unwrap();
         let slab = Arc::downgrade(&pool.0.slab);
         let mutable = pool.try_acquire().unwrap();
-        let shared = pool.try_acquire().unwrap().freeze();
-        let view = shared.view(..4);
+        let shared = pool.try_acquire().unwrap().share();
+        let view = shared.range(..4);
         let barrier = Arc::new(Barrier::new(4));
         thread::scope(|scope| {
             for owner in [
@@ -124,7 +135,7 @@ fn concurrent_returns_and_pool_close_reclaim_every_token() {
 #[test]
 fn abandoned_exhaustion_restores_the_fast_return_path() {
     let pool = SlotPool::new(WIDTH + 1, 8).unwrap();
-    let leases: Vec<_> = (0..pool.capacity())
+    let buffers: Vec<_> = (0..pool.buffer_count())
         .map(|_| pool.try_acquire().unwrap())
         .collect();
     {
@@ -138,8 +149,8 @@ fn abandoned_exhaustion_restores_the_fast_return_path() {
     assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
     assert_eq!(flags(&pool), [false, false]);
     let slab = Arc::downgrade(&pool.0.slab);
-    drop(leases);
-    assert_eq!(slab.strong_count(), pool.capacity() + 1);
+    drop(buffers);
+    assert_eq!(slab.strong_count(), pool.buffer_count() + 1);
     drop(pool);
     assert!(slab.upgrade().is_none());
 }
@@ -147,8 +158,8 @@ fn abandoned_exhaustion_restores_the_fast_return_path() {
 #[test]
 fn a_free_slot_is_acquired_without_waiting() {
     let pool = SlotPool::new(1, 8).unwrap();
-    let lease = block_on(pool.acquire());
-    assert_eq!(lease.as_ref(), [0; 8]);
+    let buffer = block_on(pool.acquire());
+    assert_eq!(buffer.as_ref(), [0; 8]);
     assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
     assert_eq!(flags(&pool), [false]);
 }
@@ -156,12 +167,12 @@ fn a_free_slot_is_acquired_without_waiting() {
 #[test]
 fn a_return_wakes_a_waiter_with_its_slot() {
     let pool = SlotPool::new(1, 8).unwrap();
-    let lease = pool.try_acquire().unwrap();
+    let buffer = pool.try_acquire().unwrap();
     let mut waiting = pin!(pool.acquire());
     assert!(block_on(poll_once(waiting.as_mut())).is_none());
-    drop(lease);
-    let lease = block_on(waiting);
-    assert_eq!(lease.as_ref(), [0; 8]);
+    drop(buffer);
+    let buffer = block_on(waiting);
+    assert_eq!(buffer.as_ref(), [0; 8]);
     assert_eq!(flags(&pool), [false]);
 }
 
@@ -171,7 +182,7 @@ fn notification_can_synchronously_acquire_and_retain_a_returned_slot() {
 
     struct AcquiringWaiter {
         pool: SlotPool,
-        acquired: Mutex<Option<BufferLease>>,
+        acquired: Mutex<Option<OwnedBuffer>>,
     }
     impl Wake for AcquiringWaiter {
         fn wake(self: Arc<Self>) {
@@ -183,7 +194,7 @@ fn notification_can_synchronously_acquire_and_retain_a_returned_slot() {
     }
 
     let pool = SlotPool::new(1, 8).unwrap();
-    let lease = pool.try_acquire().unwrap();
+    let buffer = pool.try_acquire().unwrap();
     let callback = Arc::new(AcquiringWaiter {
         pool: pool.clone(),
         acquired: Mutex::new(None),
@@ -196,7 +207,7 @@ fn notification_can_synchronously_acquire_and_retain_a_returned_slot() {
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
-    drop(lease);
+    drop(buffer);
     assert!(pool.try_acquire().is_none());
     let returned = callback.acquired.lock().unwrap().take().unwrap();
     assert_eq!(returned.as_ref(), [0; 8]);
@@ -214,7 +225,7 @@ fn notification_can_synchronously_acquire_and_retain_a_returned_slot() {
 fn waiters_arriving_and_leaving_together_keep_the_words_flagged() {
     let (waiters, rounds) = if cfg!(miri) { (2, 3) } else { (3, 300) };
     let pool = SlotPool::new(WIDTH + 1, 8).unwrap();
-    let held: Vec<_> = (0..pool.capacity())
+    let held: Vec<_> = (0..pool.buffer_count())
         .map(|_| pool.try_acquire().unwrap())
         .collect();
     let held = Mutex::new(held);
@@ -225,17 +236,17 @@ fn waiters_arriving_and_leaving_together_keep_the_words_flagged() {
                     // Arrive and leave without a slot, then wait for one.
                     let mut waiting = pin!(pool.acquire());
                     let _ = block_on(poll_once(waiting.as_mut()));
-                    let lease = block_on(pool.acquire());
-                    held.lock().unwrap().push(lease);
+                    let buffer = block_on(pool.acquire());
+                    held.lock().unwrap().push(buffer);
                 }
             });
         }
         let mut returned = 0;
         while returned < waiters * rounds {
-            let lease = held.lock().unwrap().pop();
-            match lease {
-                Some(lease) => {
-                    drop(lease);
+            let buffer = held.lock().unwrap().pop();
+            match buffer {
+                Some(buffer) => {
+                    drop(buffer);
                     returned += 1;
                 }
                 None => thread::yield_now(),
@@ -288,16 +299,16 @@ fn counting_a_waiter_past_the_count_s_bits_fails_a_debug_assertion() {
 #[test]
 fn a_notified_waiter_dropped_passes_the_slot_on() {
     let pool = SlotPool::new(1, 8).unwrap();
-    let lease = pool.try_acquire().unwrap();
+    let buffer = pool.try_acquire().unwrap();
     let mut first = Box::pin(pool.acquire());
     let mut second = pin!(pool.acquire());
     assert!(block_on(poll_once(first.as_mut())).is_none());
     assert!(block_on(poll_once(second.as_mut())).is_none());
     assert_eq!(flags(&pool), [true]);
-    drop(lease);
+    drop(buffer);
     drop(first);
-    let lease = block_on(second);
-    assert_eq!(lease.as_ref(), [0; 8]);
+    let buffer = block_on(second);
+    assert_eq!(buffer.as_ref(), [0; 8]);
     assert_eq!(pool.0.waiters.load(Ordering::Relaxed), 0);
     assert_eq!(flags(&pool), [false]);
 }
@@ -332,7 +343,7 @@ fn running(code: impl FnOnce() + Send + 'static) -> (Arc<Runs>, std::task::Waker
     (runs.clone(), std::task::Waker::from(runs))
 }
 
-type Pending = core::pin::Pin<Box<dyn Future<Output = BufferLease> + Send>>;
+type Pending = core::pin::Pin<Box<dyn Future<Output = OwnedBuffer> + Send>>;
 
 // An acquisition of `pool`, owning a handle to it, polled once through
 // `waker`.
@@ -357,33 +368,33 @@ fn a_waker_can_return_a_slot_of_the_same_pool() {
         let other = pending(pool, std::task::Waker::noop());
         drop(first);
         // Both slots are free again, and each waiter takes one.
-        let leases = (block_on(woken), block_on(other));
-        drop(leases);
+        let buffers = (block_on(woken), block_on(other));
+        drop(buffers);
         pool.try_acquire().is_some()
     });
     assert!(returned);
 }
 
-// A slot returned through the provider table, by the last holder of views
-// of it or of an owned buffer over it, wakes a waiter the same way, and the
-// waker can return another slot through the table within `wake`.
+// A slot returned by the last holder of views of it or of an owned buffer
+// over it wakes a waiter the same way, and the waker can return another slot
+// within `wake`.
 #[test]
 fn a_waker_can_return_a_slot_held_as_shared_or_owned_storage() {
     let returned = finishes(|| {
         let pool = &SlotPool::new(2, 8).unwrap();
         let mut first = pool.try_acquire().unwrap();
         first.as_mut().fill(1);
-        let first = crate::SharedBuffer::from(first.freeze());
+        let first = first.share();
         let view = first.range(2..4);
         drop(first);
-        let second = crate::OwnedBuffer::from(pool.try_acquire().unwrap());
+        let second = pool.try_acquire().unwrap();
         let (_, waker) = running(move || drop(second));
         let woken = pending(pool, &waker);
         let other = pending(pool, std::task::Waker::noop());
         // The view is the slot's last holder.
         drop(view);
-        let leases = (block_on(woken), block_on(other));
-        drop(leases);
+        let buffers = (block_on(woken), block_on(other));
+        drop(buffers);
         pool.try_acquire().is_some()
     });
     assert!(returned);
@@ -397,21 +408,21 @@ fn a_waker_can_complete_a_pending_acquire_of_the_same_pool() {
         let pool = &SlotPool::new(1, 8).unwrap();
         let held = pool.try_acquire().unwrap();
         let slot: Arc<Mutex<Option<Pending>>> = Arc::default();
-        let lease: Arc<Mutex<Option<BufferLease>>> = Arc::default();
+        let buffer: Arc<Mutex<Option<OwnedBuffer>>> = Arc::default();
         let (_, waker) = running({
-            let (slot, lease) = (slot.clone(), lease.clone());
+            let (slot, buffer) = (slot.clone(), buffer.clone());
             move || {
                 let mut waiting = slot.lock().unwrap().take().unwrap();
                 let mut context = core::task::Context::from_waker(std::task::Waker::noop());
                 let core::task::Poll::Ready(acquired) = waiting.as_mut().poll(&mut context) else {
                     panic!("the woken acquisition is still pending");
                 };
-                *lease.lock().unwrap() = Some(acquired);
+                *buffer.lock().unwrap() = Some(acquired);
             }
         });
         *slot.lock().unwrap() = Some(pending(pool, &waker));
         drop(held);
-        let acquired = lease.lock().unwrap().take();
+        let acquired = buffer.lock().unwrap().take();
         acquired.is_some()
     });
     assert!(acquired);
@@ -433,8 +444,8 @@ fn a_waker_can_drop_a_pending_acquire_of_the_same_pool() {
         let woken = pending(pool, &waker);
         *slot.lock().unwrap() = Some(pending(pool, std::task::Waker::noop()));
         drop(held);
-        let lease = block_on(woken);
-        drop(lease);
+        let buffer = block_on(woken);
+        drop(buffer);
         pool.try_acquire().is_some()
     });
     assert!(returned);
@@ -445,7 +456,7 @@ fn a_waker_can_drop_a_pending_acquire_of_the_same_pool() {
 #[test]
 fn a_notified_waiter_finding_its_slot_taken_waits_again() {
     let pool = SlotPool::new(1, 8).unwrap();
-    let lease = pool.try_acquire().unwrap();
+    let buffer = pool.try_acquire().unwrap();
     let woken = Arc::new(AtomicUsize::new(0));
     let (_, waker) = running({
         let woken = woken.clone();
@@ -454,7 +465,7 @@ fn a_notified_waiter_finding_its_slot_taken_waits_again() {
         }
     });
     let mut waiting = pending(&pool, &waker);
-    drop(lease);
+    drop(buffer);
     let taken = pool.try_acquire().unwrap();
     let (_, again) = running({
         let woken = woken.clone();
@@ -467,10 +478,10 @@ fn a_notified_waiter_finding_its_slot_taken_waits_again() {
     assert_eq!(flags(&pool), [true]);
     drop(taken);
     assert_eq!(woken.load(Ordering::Relaxed), 2);
-    let core::task::Poll::Ready(lease) = waiting.as_mut().poll(&mut context) else {
+    let core::task::Poll::Ready(buffer) = waiting.as_mut().poll(&mut context) else {
         panic!("the woken waiter found no slot");
     };
-    assert_eq!(lease.as_ref(), [0; 8]);
+    assert_eq!(buffer.as_ref(), [0; 8]);
     drop(waiting);
     assert_eq!(flags(&pool), [false]);
 }
@@ -516,7 +527,7 @@ fn a_waker_panicking_in_its_drop_leaves_the_list_intact() {
     assert!(polled.is_err());
     drop(replaced);
     drop(held);
-    let lease = block_on(behind);
-    assert_eq!(lease.as_ref(), [0; 8]);
+    let buffer = block_on(behind);
+    assert_eq!(buffer.as_ref(), [0; 8]);
     assert!(pool.0.slab.waiters.is_empty(), "the list kept a stale node");
 }

@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{OwnedBuffer, Reserve, SlotPool};
+use crate::{OwnedBuffer, Reservation, SlotPool};
 
 /// A source of segments: the heap, a [`SlotPool`] or a pool built over one,
 /// such as base-scheduler's `HeapBufferPool`, and in time io_uring's
@@ -13,15 +13,16 @@ use crate::{OwnedBuffer, Reserve, SlotPool};
 /// it when it has a segment free and large enough, and from the heap
 /// otherwise.
 pub trait Provider {
-    /// The room the layers below need around a payload, none by default.
+    /// A description of the room the layers below need around a payload,
+    /// none by default; it holds no storage.
     #[inline]
-    fn reserve(&self) -> Reserve {
-        Reserve::NONE
+    fn reservation(&self) -> Reservation {
+        Reservation::NONE
     }
 
     /// A segment for `payload` bytes: an empty window after
-    /// `reserve().headroom` bytes of headroom, with room for the payload and
-    /// `reserve().tailroom` after it, or `None` when the provider has none
+    /// `reservation().headroom` bytes of headroom, with room for the payload
+    /// and `reservation().tailroom` after it, or `None` when the provider has none
     /// free or none so large.
     fn allocate(&self, payload: usize) -> Option<OwnedBuffer>;
 
@@ -36,8 +37,8 @@ pub trait Provider {
 
 impl<P: Provider + ?Sized> Provider for &P {
     #[inline]
-    fn reserve(&self) -> Reserve {
-        (**self).reserve()
+    fn reservation(&self) -> Reservation {
+        (**self).reservation()
     }
 
     #[inline]
@@ -59,8 +60,8 @@ impl Provider for SlotPool {
         if payload > self.buffer_size() {
             return None;
         }
-        let mut buffer = OwnedBuffer::from(self.try_acquire()?);
-        buffer.trim(buffer.len());
+        let mut buffer = self.try_acquire()?;
+        buffer.truncate(0);
         Some(buffer)
     }
 
@@ -84,8 +85,8 @@ impl Provider for Heap {
 
 /// A provider for the layer above another, adding the layer's own room to
 /// the room the provider below declares: a protocol layer composes it once a
-/// connection, and allocates every outgoing unit from it, so that each layer
-/// below frames the unit in place.
+/// connection, and allocates every outgoing payload from it, so that each
+/// layer below frames it in place.
 ///
 /// ```rust
 /// use base_buffer::{Heap, Layer, Provider};
@@ -107,46 +108,42 @@ pub struct Layer<P> {
     below: P,
     headroom: usize,
     tailroom: usize,
-    unit: usize,
+    payload_size_limit: usize,
 }
 
 impl<P: Provider> Layer<P> {
-    /// The layer adding `headroom` and `tailroom` around at most `unit`
-    /// bytes of payload a unit, over `below`.
-    pub fn new(below: P, headroom: usize, tailroom: usize, unit: usize) -> Self {
+    /// The layer adding `headroom` and `tailroom` around at most
+    /// `payload_size_limit` bytes of payload a segment, over `below`.
+    pub fn new(below: P, headroom: usize, tailroom: usize, payload_size_limit: usize) -> Self {
         Self {
             below,
             headroom,
             tailroom,
-            unit,
+            payload_size_limit,
         }
-    }
-
-    /// The provider below.
-    pub fn below(&self) -> &P {
-        &self.below
     }
 }
 
 impl<P: Provider> Provider for Layer<P> {
     #[inline]
-    fn reserve(&self) -> Reserve {
+    fn reservation(&self) -> Reservation {
         self.below
-            .reserve()
-            .above(self.headroom, self.tailroom, self.unit)
+            .reservation()
+            .above(self.headroom, self.tailroom, self.payload_size_limit)
     }
 
     /// A segment from the provider below for the payload and this layer's
     /// room, whose window is moved on past this layer's headroom; `None` for
-    /// a payload past the [unit](Reserve::unit) the layer declares, which
-    /// one of its units cannot carry, or when the provider below has no
-    /// segment with the room.
+    /// a payload past the
+    /// [`payload_size_limit`](Reservation::payload_size_limit) the layer
+    /// declares, which one of its segments cannot carry, or when the
+    /// provider below has no segment with the room.
     #[inline]
     fn allocate(&self, payload: usize) -> Option<OwnedBuffer> {
-        if payload > self.reserve().unit {
+        if payload > self.reservation().payload_size_limit {
             return None;
         }
-        // The unit is at most what is left after the room, so a payload
+        // The limit is at most what is left after the room, so a payload
         // within it fits beside the room, when the room itself fits.
         let size = self.headroom.checked_add(self.tailroom)? + payload;
         let mut buffer = self.below.allocate(size)?;
@@ -154,7 +151,7 @@ impl<P: Provider> Provider for Layer<P> {
             return None;
         }
         buffer.filled(self.headroom);
-        buffer.consume(self.headroom);
+        buffer.advance(self.headroom);
         Some(buffer)
     }
 }

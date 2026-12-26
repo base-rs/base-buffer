@@ -2,26 +2,26 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::block::{Block, BytePointer, HEADER};
-use crate::storage::{Class, Owner};
-use crate::{BufferSlice, IoBuf, OwnedBuffer, SharedLease};
+use crate::storage::Owner;
+use crate::{IoBuf, OwnedBuffer};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     fmt,
     hash::{Hash, Hasher},
+    mem::ManuallyDrop,
     ops::{Bound, Deref, RangeBounds},
     ptr::NonNull,
 };
 
 /// A window of bytes shared without copying: a handle, cheap to clone, which
 /// many owners can hold at once. The bytes are read-only while they are shared;
-/// [`as_mut_slice`](Self::as_mut_slice) changes them only through a handle
-/// that is the only one.
+/// [`try_unique`](Self::try_unique) makes the only handle writable again.
 ///
 /// A `SharedBuffer` is built without copying its bytes from a static slice, a
 /// `Vec<u8>` or `Box<[u8]>`, which it keeps behind an `Arc`, an `Arc<[u8]>`,
 /// an `Arc<Vec<u8>>`, any owner of bytes behind an `Arc` with
-/// [`from_owner`](Self::from_owner), or a pool's [`SharedLease`] or a
-/// [`BufferSlice`] of one, which it keeps without an allocation. A
+/// [`from_owner`](Self::from_owner), or an [`OwnedBuffer`], such as a pool's
+/// slot, which it keeps without an allocation. A
 /// [`StreamBuffer`](crate::StreamBuffer) hands out the data it holds as
 /// `SharedBuffer` too, sharing its heap block or pool slot. The address and
 /// length are kept beside the owner, so reading the bytes never asks the
@@ -39,19 +39,38 @@ use core::{
 /// assert_eq!(SharedBuffer::from_static(b"hello"), shared);
 /// ```
 pub struct SharedBuffer {
-    pub(crate) owner: Owner,
+    // Dropped by the buffer's own drop, which releases a pool slot inline.
+    pub(crate) owner: ManuallyDrop<Owner>,
     pub(crate) address: BytePointer,
     pub(crate) length: usize,
 }
 
 impl Clone for SharedBuffer {
-    #[inline]
+    #[inline(always)]
     fn clone(&self) -> Self {
-        if let Owner::Slot(_) = self.owner {
-            return self.clone_slot();
+        // Another provider's slot is counted through its table, out of line,
+        // so that cloning other kinds of storage saves no registers for the
+        // call.
+        match &*self.owner {
+            Owner::Pool(slot) => {
+                return Self {
+                    owner: ManuallyDrop::new(Owner::Pool(slot.share())),
+                    address: self.address,
+                    length: self.length,
+                };
+            }
+            Owner::Block(block) => {
+                return Self {
+                    owner: ManuallyDrop::new(Owner::Block(block.share())),
+                    address: self.address,
+                    length: self.length,
+                };
+            }
+            Owner::Slot(_) => return self.clone_through_table(),
+            _ => {}
         }
         Self {
-            owner: self.owner.share(),
+            owner: ManuallyDrop::new(self.owner.share()),
             address: self.address,
             length: self.length,
         }
@@ -59,16 +78,21 @@ impl Clone for SharedBuffer {
 }
 
 impl SharedBuffer {
-    // A clone of a piece of a provider's slot, out of line, so that cloning
-    // other kinds of storage does not save the registers the slot's table
-    // call needs.
+    #[cold]
     #[inline(never)]
-    fn clone_slot(&self) -> Self {
+    fn clone_through_table(&self) -> Self {
         Self {
-            owner: self.owner.share(),
+            owner: ManuallyDrop::new(self.owner.share()),
             address: self.address,
             length: self.length,
         }
+    }
+}
+
+impl Drop for SharedBuffer {
+    #[inline(always)]
+    fn drop(&mut self) {
+        crate::storage::drop_owner(&mut self.owner);
     }
 }
 
@@ -76,7 +100,7 @@ impl SharedBuffer {
     /// Bytes that live for the program, as a static response's.
     pub const fn from_static(bytes: &'static [u8]) -> Self {
         Self {
-            owner: Owner::Static,
+            owner: ManuallyDrop::new(Owner::Static),
             // SAFETY: a slice's address is never null.
             address: BytePointer(unsafe { NonNull::new_unchecked(bytes.as_ptr().cast_mut()) }),
             length: bytes.len(),
@@ -96,7 +120,7 @@ impl SharedBuffer {
         let bytes = (*owner).as_ref();
         let (address, length) = (pointer(bytes), bytes.len());
         Self {
-            owner: Owner::Foreign(owner),
+            owner: ManuallyDrop::new(Owner::Foreign(owner)),
             address,
             length,
         }
@@ -105,7 +129,7 @@ impl SharedBuffer {
     // A range of a heap block, which no holder writes while it is shared.
     pub(crate) fn from_block(block: Block, address: NonNull<u8>, length: usize) -> Self {
         Self {
-            owner: Owner::Block(block),
+            owner: ManuallyDrop::new(Owner::Block(block)),
             address: BytePointer(address),
             length,
         }
@@ -135,8 +159,9 @@ impl SharedBuffer {
     // all of it, so that it moves on without another copy.
     #[inline]
     pub(crate) fn keeps(&self) -> bool {
-        match &self.owner {
+        match &*self.owner {
             Owner::Block(block) => bounded(self.length, block.capacity()),
+            Owner::Pool(slot) => slot.keeps() && bounded(self.length, slot.capacity()),
             Owner::Slot(slot) => slot.keeps() && bounded(self.length, slot.capacity()),
             // A buffer's adopted storage, as a block; a vector given as
             // data is shared in pieces whatever their size.
@@ -227,36 +252,10 @@ impl SharedBuffer {
         range
     }
 
-    /// The bytes, mutable, when this handle is the only holder of a vector
-    /// or heap block: a buffer given a `Vec<u8>` changes it in place. `None`
-    /// when anything else holds the owner, including a stream buffer that
-    /// shared these bytes, and for static, foreign and pool-slot owners,
-    /// whose views are immutable.
-    pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
-        let address = match &mut self.owner {
-            Owner::Vec(vector) | Owner::Adopted(vector) => {
-                let vector = Arc::get_mut(vector)?;
-                let offset = self.address.0.as_ptr() as usize - vector.as_ptr() as usize;
-                // SAFETY: the range is within the vector, and the pointer
-                // derives from the vector's own, without a reference to its
-                // bytes, so reads through the address stay valid after
-                // writes through the returned borrow.
-                let address = unsafe { NonNull::new_unchecked(vector.as_mut_ptr().add(offset)) };
-                self.address = BytePointer(address);
-                address
-            }
-            Owner::Block(block) if block.is_unique() => self.address.0,
-            _ => return None,
-        };
-        // SAFETY: nothing else holds the owner, so nothing else reads or
-        // writes this range until the borrow ends.
-        Some(unsafe { core::slice::from_raw_parts_mut(address.as_ptr(), self.length) })
-    }
-
     /// Copy the bytes into an owned buffer, or take the vector when nothing
     /// else shares it and these are all its bytes.
     pub fn into_vec(self) -> Vec<u8> {
-        if let Owner::Vec(vector) | Owner::Adopted(vector) = &self.owner
+        if let Owner::Vec(vector) | Owner::Adopted(vector) = &*self.owner
             && self.address.0.as_ptr().cast_const() == vector.as_ptr()
             && self.length == vector.len()
         {
@@ -283,12 +282,6 @@ impl SharedBuffer {
         }
     }
 
-    /// How costly the storage these bytes share is to keep alive.
-    #[inline]
-    pub fn class(&self) -> Class {
-        self.owner.class()
-    }
-
     /// The bytes as an [`OwnedBuffer`], writable, when this is the only
     /// holder of their storage, a heap block, a vector given as data or a
     /// pool's slot: the last holder of data sent and acknowledged writes it
@@ -305,8 +298,15 @@ impl SharedBuffer {
         let start = self.address.0.as_ptr() as usize;
         // The window's address, derived from the storage itself so that it
         // may be written, and the room around it.
-        let (address, headroom, tailroom) = match &mut self.owner {
+        let (address, headroom, tailroom) = match &mut *self.owner {
             Owner::Block(block) if block.is_unique() => (self.address.0, 0, 0),
+            Owner::Pool(slot) if slot.is_unique() => {
+                let base = slot.base();
+                let offset = start - base.as_ptr() as usize;
+                // SAFETY: the window is within the slot, at `offset`.
+                let address = unsafe { base.add(offset) };
+                (address, offset, slot.capacity() - offset - self.length)
+            }
             Owner::Slot(slot) if slot.is_unique() => {
                 let base = slot.base();
                 let offset = start - base.as_ptr() as usize;
@@ -327,7 +327,7 @@ impl SharedBuffer {
             }
             _ => return Err(self),
         };
-        let owner = core::mem::replace(&mut self.owner, Owner::Static);
+        let owner = core::mem::replace(&mut *self.owner, Owner::Static);
         Ok(OwnedBuffer::from_parts(
             owner,
             BytePointer(address),
@@ -422,7 +422,7 @@ impl From<Arc<[u8]>> for SharedBuffer {
     fn from(bytes: Arc<[u8]>) -> Self {
         let (address, length) = (pointer(&bytes), bytes.len());
         Self {
-            owner: Owner::Slice(bytes),
+            owner: ManuallyDrop::new(Owner::Slice(bytes)),
             address,
             length,
         }
@@ -433,38 +433,19 @@ impl From<Arc<Vec<u8>>> for SharedBuffer {
     fn from(bytes: Arc<Vec<u8>>) -> Self {
         let (address, length) = (pointer(&bytes), bytes.len());
         Self {
-            owner: Owner::Vec(bytes),
+            owner: ManuallyDrop::new(Owner::Vec(bytes)),
             address,
             length,
         }
     }
 }
 
-impl From<SharedLease> for SharedBuffer {
-    /// Keep the shared lease's hold on its slot, without an allocation. Data
-    /// kept from it is shared by the pool's rule: when it is at least about
-    /// half of the slot, while the pool has a slot free.
+impl From<OwnedBuffer> for SharedBuffer {
+    /// Freeze the owned buffer's window, as [`OwnedBuffer::share`] does,
+    /// without a copy or an allocation.
     #[inline]
-    fn from(frozen: SharedLease) -> Self {
-        let (address, length) = (pointer(frozen.as_ref()), frozen.as_ref().len());
-        Self {
-            owner: Owner::Slot(frozen.into_slot()),
-            address,
-            length,
-        }
-    }
-}
-
-impl From<BufferSlice<SharedLease>> for SharedBuffer {
-    /// Keep the view's shared lease and its range, without an allocation,
-    /// as for a [`SharedLease`].
-    fn from(slice: BufferSlice<SharedLease>) -> Self {
-        let (address, length) = (pointer(slice.as_ref()), slice.as_ref().len());
-        Self {
-            owner: Owner::Slot(slice.into_inner().into_slot()),
-            address,
-            length,
-        }
+    fn from(buffer: OwnedBuffer) -> Self {
+        buffer.share()
     }
 }
 

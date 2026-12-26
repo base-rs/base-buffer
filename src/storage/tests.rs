@@ -106,21 +106,32 @@ static ABUNDANT: StorageTable = StorageTable {
     ..RING_TABLE
 };
 
+// The same ring, as bounded storage, as a pool's: a kept piece keeps its slot
+// while the ring has another ready.
+static BOUNDED: StorageTable = StorageTable {
+    class: Class::Bounded,
+    available: |state| {
+        // SAFETY: a holder keeps the ring alive.
+        unsafe { state.cast::<Ring>().as_ref() }.ready() != 0
+    },
+    ..RING_TABLE
+};
+
 #[test]
 fn scarce_storage_is_copied_whenever_kept_and_its_ring_refills() {
     let ring = Ring::new(2);
     let frame = ring.receive(&[5; SIZE]).unwrap();
-    assert_eq!(frame.class(), Class::Scarce);
+    assert_eq!(frame.owner.class(), Class::Scarce);
     assert_eq!(ring.ready(), 1);
     // Shared within the call, it holds the slot; kept beyond it, even whole,
     // it is copied, and the slot goes back to the ring.
     let shared = frame.share();
-    assert_eq!(shared.class(), Class::Scarce);
+    assert_eq!(shared.owner.class(), Class::Scarce);
     let address = shared.as_ptr();
     let kept = shared.clone().keep();
     assert_ne!(kept.as_ptr(), address);
     assert_eq!(kept, vec![5; SIZE]);
-    assert_eq!(kept.class(), Class::Abundant);
+    assert_eq!(kept.owner.class(), Class::Abundant);
     drop(shared);
     assert_eq!(ring.ready(), 2);
     assert_eq!(ring.refills.load(Ordering::Relaxed), 1);
@@ -155,7 +166,7 @@ fn every_owner_is_shared_and_classed() {
     for owner in owners {
         let clone = owner.clone();
         assert_eq!(clone, owner);
-        assert_eq!(clone.class(), Class::Abundant);
+        assert_eq!(clone.owner.class(), Class::Abundant);
     }
 }
 
@@ -165,7 +176,7 @@ fn only_the_same_writable_storage_is_the_same() {
     let other = SharedBuffer::copy_from_slice(b"block");
     let vector = alloc::sync::Arc::new(b"vector".to_vec());
     let pool = crate::SlotPool::new(2, 8).unwrap();
-    let slot = OwnedBuffer::from(pool.try_acquire().unwrap());
+    let slot = pool.try_acquire().unwrap();
     let owners = [
         &block.owner,
         &other.owner,
@@ -180,13 +191,29 @@ fn only_the_same_writable_storage_is_the_same() {
         }
     }
     assert!(Owner::Adopted(vector.clone()).same(&Owner::Adopted(vector)));
+    assert_eq!(slot.owner.class(), Class::Bounded);
+}
+
+#[test]
+fn bounded_slots_are_kept_while_their_provider_has_another() {
+    let ring = Ring::new(2);
+    let frame = ring.receive_as(&BOUNDED, &[9; SIZE]).unwrap().share();
+    assert_eq!(frame.owner.class(), Class::Bounded);
+    let address = frame.as_ptr();
+    assert_eq!(frame.clone().keep().as_ptr(), address);
+    // With none ready, a kept piece is copied, so that the ring is not
+    // starved.
+    let other = ring.receive(b"x").unwrap();
+    assert_ne!(frame.clone().keep().as_ptr(), address);
+    drop((frame, other));
+    assert_eq!(ring.ready(), 2);
 }
 
 #[test]
 fn abundant_slots_are_kept_by_size_alone() {
     let ring = Ring::new(1);
     let frame = ring.receive_as(&ABUNDANT, &[8; SIZE]).unwrap().share();
-    assert_eq!(frame.class(), Class::Abundant);
+    assert_eq!(frame.owner.class(), Class::Abundant);
     let address = frame.as_ptr();
     assert_eq!(frame.clone().keep().as_ptr(), address);
     assert_ne!(frame.range(..4).keep().as_ptr(), address);

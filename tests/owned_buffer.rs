@@ -8,8 +8,8 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use base_buffer::{
-    BufferList, Class, Heap, IoBuf, IoBufMut, Layer, OwnedBuffer, Provider, ReceiveBuffer, Reserve,
-    SharedBuffer, SlotPool, StreamBuffer,
+    BufferList, Heap, IoBuf, IoBufMut, Layer, OwnedBuffer, Provider, Reservation, SharedBuffer,
+    SlotPool, StreamBuffer,
 };
 
 fn filled(headroom: usize, bytes: &[u8]) -> OwnedBuffer {
@@ -41,22 +41,22 @@ fn a_window_grows_into_its_room_and_gives_it_back() {
     assert!(buffer.append(8).is_none());
     assert_eq!(buffer.data(), b"<<abc>>");
     // Reading the framing off gives it back to the room.
-    buffer.consume(2);
-    buffer.trim(2);
+    buffer.advance(2);
+    buffer.truncate(3);
     assert_eq!(buffer.data(), b"abc");
     assert_eq!((buffer.headroom(), buffer.tailroom()), (4, 9));
     buffer.data_mut()[0] = b'A';
     buffer.truncate(1);
     assert_eq!(buffer.as_ref(), b"A");
     assert_eq!(buffer.as_mut(), b"A");
-    assert_eq!(buffer.class(), Class::Abundant);
+    // Truncating to no shorter a window changes nothing.
+    buffer.truncate(2);
+    assert_eq!((buffer.len(), buffer.tailroom()), (1, 11));
     assert!(format!("{buffer:?}").contains("headroom: 4"));
     // Past the window or the room, it panics, changing nothing.
     for change in [
         (|buffer: &mut OwnedBuffer| buffer.filled(12)) as fn(&mut OwnedBuffer),
-        |buffer| buffer.consume(2),
-        |buffer| buffer.trim(2),
-        |buffer| buffer.truncate(2),
+        |buffer| buffer.advance(2),
         |buffer| drop(buffer.split_to(2)),
     ] {
         assert!(catch_unwind(AssertUnwindSafe(|| change(&mut buffer))).is_err());
@@ -100,7 +100,8 @@ fn sharing_freezes_the_window_in_place() {
     let shared = buffer.share();
     assert_eq!(shared.as_ptr(), address);
     assert_eq!(shared, &b"frozen"[..]);
-    assert_eq!(shared.class(), Class::Abundant);
+    let converted = SharedBuffer::from(filled(0, b"converted"));
+    assert_eq!(converted, &b"converted"[..]);
 }
 
 #[test]
@@ -142,13 +143,15 @@ fn the_last_holder_writes_again() {
 #[test]
 fn a_pool_slot_is_unique_again_with_all_its_room() {
     let pool = SlotPool::new(2, 64).unwrap();
-    let mut lease = pool.try_acquire().unwrap();
-    lease.as_mut()[..4].copy_from_slice(b"slot");
-    lease.truncate(4);
-    let buffer = OwnedBuffer::from(lease);
+    let mut buffer = pool.try_acquire().unwrap();
+    assert_eq!(
+        (buffer.len(), buffer.headroom(), buffer.tailroom()),
+        (64, 0, 0)
+    );
+    buffer.as_mut()[..4].copy_from_slice(b"slot");
+    buffer.truncate(4);
     assert_eq!(buffer.data(), b"slot");
     assert_eq!((buffer.headroom(), buffer.tailroom()), (0, 60));
-    assert_eq!(buffer.class(), Class::Bounded);
     let mut back = buffer.share();
     let front = back.split_to(1);
     let back = back.try_unique().unwrap_err();
@@ -164,16 +167,21 @@ fn a_pool_slot_is_unique_again_with_all_its_room() {
     drop(unique);
     assert!(pool.try_acquire().is_some());
     drop(other);
-    // A lease with views split from its front gives them no room.
-    let mut lease = pool.try_acquire().unwrap();
-    let view = lease.split_to(8);
-    let buffer = OwnedBuffer::from(lease);
+    // A buffer split at its front gives the front no tailroom and the back
+    // no headroom.
+    let mut buffer = pool.try_acquire().unwrap();
+    let other = pool.try_acquire().unwrap();
+    let front = buffer.split_to(8);
     assert_eq!(
         (buffer.headroom(), buffer.len(), buffer.tailroom()),
         (0, 56, 0)
     );
-    drop((view, buffer));
+    assert_eq!((front.headroom(), front.len(), front.tailroom()), (0, 8, 0));
+    drop(buffer);
+    assert!(pool.try_acquire().is_none());
+    drop(front);
     assert!(pool.try_acquire().is_some());
+    drop(other);
 }
 
 #[test]
@@ -186,9 +194,9 @@ fn kept_data_shares_its_storage_by_size_and_class() {
     // A pool's slot, by size while the pool has a slot free, and copied when
     // it has none.
     let pool = SlotPool::new(2, 64).unwrap();
-    let mut lease = pool.try_acquire().unwrap();
-    lease.as_mut().fill(2);
-    let slot = SharedBuffer::from(lease.freeze());
+    let mut buffer = pool.try_acquire().unwrap();
+    buffer.as_mut().fill(2);
+    let slot = SharedBuffer::from(buffer);
     let address = slot.as_ptr();
     assert_eq!(slot.clone().keep().as_ptr(), address);
     assert_ne!(slot.range(..8).keep().as_ptr(), address);
@@ -196,7 +204,8 @@ fn kept_data_shares_its_storage_by_size_and_class() {
     let copied = slot.clone().keep();
     assert_ne!(copied.as_ptr(), address);
     assert_eq!(copied, slot);
-    assert_eq!(copied.class(), Class::Abundant);
+    // Copied into a block of its own, which is kept as it is.
+    assert_eq!(copied.clone().keep().as_ptr(), copied.as_ptr());
     drop(held);
     // Static and given bytes are kept as they are.
     let given = SharedBuffer::from(vec![3; 16]);
@@ -213,68 +222,70 @@ fn a_vector_is_a_window_without_room() {
 
 #[test]
 fn an_owned_buffer_is_stable_storage_for_owned_io() {
-    fn owned<B: IoBufMut + ReceiveBuffer>(mut buffer: B) -> B::Frozen {
+    fn owned<B: IoBufMut>(mut buffer: B) -> Box<B> {
         let address = buffer.as_mut().as_ptr();
         // Moved, as an operation's future moves its buffer.
         let mut moved = Box::new(buffer);
         assert_eq!(AsRef::<[u8]>::as_ref(&*moved).as_ptr(), address);
         AsMut::<[u8]>::as_mut(&mut *moved)[..2].copy_from_slice(b"ok");
-        moved.truncate(2);
-        moved.freeze()
+        moved
     }
     let mut buffer = OwnedBuffer::with_capacity(8);
     buffer.filled(8);
-    assert_eq!(owned(buffer), &b"ok"[..]);
+    let mut buffer = *owned(buffer);
+    buffer.truncate(2);
+    assert_eq!(buffer.share(), &b"ok"[..]);
     let slice = filled(0, b"slice").slice(1..3);
     assert_eq!(slice.as_ref(), b"li");
 }
 
 #[test]
 fn reserves_add_each_layers_room_and_take_the_smaller_unit() {
-    assert_eq!(Reserve::default(), Reserve::NONE);
-    let device = Reserve {
+    assert_eq!(Reservation::default(), Reservation::NONE);
+    let device = Reservation {
         headroom: 12,
         tailroom: 0,
-        unit: 1514,
+        payload_size_limit: 1514,
     };
     let tls = device.above(5, 17, 16 * 1024);
     assert_eq!(
         tls,
-        Reserve {
+        Reservation {
             headroom: 17,
             tailroom: 17,
-            unit: 1492
+            payload_size_limit: 1492
         }
     );
     // Over no reserve, the layer's own unit; room never overflows.
-    assert_eq!(Reserve::NONE.above(5, 17, 1024).unit, 1024);
-    let huge = Reserve::NONE.above(usize::MAX, usize::MAX, 1);
     assert_eq!(
-        (huge.headroom, huge.tailroom, huge.unit),
+        Reservation::NONE.above(5, 17, 1024).payload_size_limit,
+        1024
+    );
+    let huge = Reservation::NONE.above(usize::MAX, usize::MAX, 1);
+    assert_eq!(
+        (huge.headroom, huge.tailroom, huge.payload_size_limit),
         (usize::MAX, usize::MAX, 0)
     );
-    assert_eq!(device.above(2000, 0, 100).unit, 0);
+    assert_eq!(device.above(2000, 0, 100).payload_size_limit, 0);
 }
 
 #[test]
 fn providers_hand_out_segments_with_their_room() {
-    assert_eq!(Heap.reserve(), Reserve::NONE);
+    assert_eq!(Heap.reservation(), Reservation::NONE);
     let segment = Heap.allocate(10).unwrap();
     assert!(segment.is_empty() && segment.tailroom() >= 10);
     // A pool's slot, when the payload fits in one and one is free.
     let pool = SlotPool::new(1, 64).unwrap();
-    assert_eq!(pool.reserve(), Reserve::NONE);
+    assert_eq!(pool.reservation(), Reservation::NONE);
     assert!(pool.allocate(65).is_none());
     let segment = pool.allocate(64).unwrap();
     assert_eq!((segment.len(), segment.tailroom()), (0, 64));
-    assert_eq!(segment.class(), Class::Bounded);
     assert!(pool.allocate(1).is_none());
     drop(segment);
     // Layers over a pool, through a reference, too.
     let layer = Layer::new(&pool, 2, 4, 32);
-    assert_eq!(layer.reserve().headroom, 2);
-    assert_eq!(layer.reserve().unit, 32);
-    assert_eq!(layer.below().buffer_size(), 64);
+    assert_eq!(layer.reservation().headroom, 2);
+    assert_eq!(layer.reservation().payload_size_limit, 32);
     let mut segment = layer.allocate(8).unwrap();
     assert_eq!((segment.headroom(), segment.tailroom()), (2, 62));
     segment.append(8).unwrap().fill(1);
@@ -290,11 +301,11 @@ fn providers_hand_out_segments_with_their_room() {
 fn stacked_layers_frame_one_segment_in_place() {
     struct Transport;
     impl Provider for Transport {
-        fn reserve(&self) -> Reserve {
-            Reserve {
+        fn reservation(&self) -> Reservation {
+            Reservation {
                 headroom: 12,
                 tailroom: 126,
-                unit: 65_535,
+                payload_size_limit: 65_535,
             }
         }
         fn allocate(&self, payload: usize) -> Option<OwnedBuffer> {
@@ -304,7 +315,7 @@ fn stacked_layers_frame_one_segment_in_place() {
     let tls = Layer::new(Transport, 5, 17, 16 * 1024);
     for (header, payload) in [(2, 125), (4, 1000), (10, 16_000), (9, 1024)] {
         let framing = Layer::new(&tls, header, 0, usize::MAX);
-        assert_eq!(framing.reserve().headroom, 12 + 5 + header);
+        assert_eq!(framing.reservation().headroom, 12 + 5 + header);
         let mut segment = framing.allocate(payload).unwrap();
         segment.append(payload).unwrap().fill(b'p');
         segment.prepend(header).unwrap().fill(b'h');
@@ -316,8 +327,8 @@ fn stacked_layers_frame_one_segment_in_place() {
         assert_eq!(segment.len(), 12 + 5 + header + payload + 17);
         // One segment, added to a list as one.
         let mut list = BufferList::new();
-        list.push(segment.share());
-        assert_eq!(list.count(), 1);
+        list.push(segment);
+        assert_eq!(list.segments().len(), 1);
     }
 }
 
@@ -351,7 +362,10 @@ fn a_stream_buffer_grows_into_any_providers_storage() {
     assert!(shared.try_acquire().is_none());
     drop(buffer);
     assert!(shared.try_acquire().is_some());
-    assert_eq!(<&SlotPool as Provider>::reserve(&&pool), Reserve::NONE);
+    assert_eq!(
+        <&SlotPool as Provider>::reservation(&&pool),
+        Reservation::NONE
+    );
     // A layer whose room overflows allocates nothing.
     assert!(Layer::new(Heap, 0, usize::MAX, 1).allocate(1).is_none());
     // Nor one for a payload past its unit, which one unit cannot carry.
@@ -439,9 +453,9 @@ fn a_stream_buffer_trusts_no_providers_storage() {
 #[test]
 fn kept_pieces_follow_the_pools_free_slots() {
     let pool = SlotPool::new(1, 4096).unwrap();
-    let mut lease = pool.try_acquire().unwrap();
-    lease.as_mut().fill(1);
-    let piece = SharedBuffer::from(lease.freeze());
+    let mut buffer = pool.try_acquire().unwrap();
+    buffer.as_mut().fill(1);
+    let piece = buffer.share();
     let address = piece.as_ptr();
     let mut list = BufferList::new();
     list.push(piece);
@@ -453,11 +467,11 @@ fn kept_pieces_follow_the_pools_free_slots() {
     let mut buffer = StreamBuffer::with_read_size(1024).with_provider(pool.clone());
     buffer.extend(&[7; 1024]);
     assert!(buffer.fence(0..1024));
-    assert!(buffer.share(buffer.data(), 0).is_some());
+    assert!(buffer.share(buffer.data()).is_some());
     let held = pool.try_acquire().unwrap();
-    assert!(buffer.share(buffer.data(), 0).is_none());
+    assert!(buffer.share(buffer.data()).is_none());
     drop(held);
-    assert!(buffer.share(buffer.data(), 0).is_some());
+    assert!(buffer.share(buffer.data()).is_some());
 }
 
 // A provider bounded below the size a block would grow to still provides

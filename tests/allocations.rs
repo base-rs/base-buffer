@@ -90,7 +90,7 @@ fn headers_before_shared_payloads_allocate_nothing() {
         steady(&mut list, |list| {
             list.extend(&[0x82, 0x7e, 0x10, 0x00]);
             list.give(payload.clone());
-            assert_eq!(list.count(), 2);
+            assert_eq!(list.segments().len(), 2);
         }),
         0
     );
@@ -101,7 +101,7 @@ fn headers_before_shared_payloads_allocate_nothing() {
                 list.extend(&[0x82, 0x7e, 0x10, 0x00]);
                 list.give(message.clone());
             }
-            assert_eq!(list.count(), 8);
+            assert_eq!(list.segments().len(), 8);
         }),
         0
     );
@@ -121,7 +121,7 @@ fn framing_after_and_between_shared_pieces_allocates_nothing() {
                 list.extend(b"\r\n");
             }
             list.extend(b"0\r\ntrailer: yes\r\n\r\n");
-            assert_eq!(list.count(), 7);
+            assert_eq!(list.segments().len(), 7);
             assert_eq!(list.len(), 3 * (6 + 8192 + 2) + 19);
         }),
         0
@@ -135,7 +135,7 @@ fn framing_after_and_between_shared_pieces_allocates_nothing() {
             list.extend(b"\r\n");
             list.give(chunk.clone());
             while !list.is_empty() {
-                let n = list.data().len().min(1000);
+                let n = list.front().unwrap_or_default().len().min(1000);
                 list.advance(n);
             }
         }),
@@ -188,15 +188,15 @@ fn empty(list: &mut BufferList, payload: &SharedBuffer, how: &str) {
         }
         "advance a segment at a time" => {
             while !list.is_empty() {
-                list.advance(list.data().len());
+                list.advance(list.front().unwrap_or_default().len());
             }
         }
         "advance most, then gather" => {
             list.advance(list.len() - 100);
-            assert_eq!(list.data_mut().len(), 100);
+            assert_eq!(list.make_contiguous().len(), 100);
         }
         "take fronts, then clear" => {
-            while list.count() > 1 {
+            while list.segments().len() > 1 {
                 list.take_front(usize::MAX);
             }
         }
@@ -236,7 +236,7 @@ fn batches_allocate_nothing_once_warm_however_they_are_written_out() {
                 let messages = sizes[round % sizes.len()];
                 let before = allocations();
                 batch(&mut list, &payload, messages);
-                assert_eq!(list.count(), 2 * messages);
+                assert_eq!(list.segments().len(), 2 * messages);
                 empty(&mut list, &payload, how);
                 if round >= 2 {
                     assert_eq!(
@@ -392,13 +392,13 @@ fn steady_state_acquire_share_views_and_return_allocate_nothing() {
     let pool = SlotPool::new(2, 64).unwrap();
     let before = allocations();
     for _ in 0..128 {
-        let mut lease = pool.try_acquire().unwrap();
-        lease.as_mut().fill(42);
-        lease.truncate(32);
-        let front = lease.split_to(8);
-        let shared = lease.freeze();
-        let first = shared.view(..16);
-        let second = shared.view(16..);
+        let mut buffer = pool.try_acquire().unwrap();
+        buffer.as_mut().fill(42);
+        buffer.truncate(32);
+        let front = buffer.split_to(8);
+        let shared = buffer.share();
+        let first = shared.range(..16);
+        let second = shared.range(16..);
         std::hint::black_box((front.as_ref(), first.as_ref(), second.as_ref()));
     }
     assert_eq!(allocations(), before);

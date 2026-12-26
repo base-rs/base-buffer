@@ -1,8 +1,8 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The slot pool: leases, shared leases and their views, returns across
-//! threads, waiting, and the options a pool is built with.
+//! The slot pool: the buffers it hands out, shared and in pieces, returns
+//! across threads, waiting, and the options a pool is built with.
 
 use base_buffer::{BufferPoolOptions, BufferPoolOptionsError, IoBuf, SlotPool};
 use futures_lite::future::{block_on, poll_once};
@@ -14,7 +14,7 @@ fn pools_validate_capacity_and_recycle_stable_initialized_storage() {
         assert!(SlotPool::new(count, size).is_err());
     }
     let pool = SlotPool::new(1, 16).unwrap();
-    assert_eq!(pool.capacity(), 1);
+    assert_eq!(pool.buffer_count(), 1);
     assert_eq!(pool.buffer_size(), 16);
     let mut buffer = pool.try_acquire().unwrap();
     let pointer = buffer.as_ref().as_ptr();
@@ -27,16 +27,16 @@ fn pools_validate_capacity_and_recycle_stable_initialized_storage() {
 }
 
 #[test]
-fn shared_leases_hold_storage_until_the_final_cross_thread_return() {
+fn shared_slots_hold_storage_until_the_final_cross_thread_return() {
     let pool = SlotPool::new(1, 16).unwrap();
     let mut buffer = pool.try_acquire().unwrap();
     buffer.as_mut()[..6].copy_from_slice(b"abcdef");
     buffer.truncate(6);
     let pointer = buffer.as_ref().as_ptr() as usize;
-    let frozen = buffer.freeze();
-    let first = frozen.view(..3);
-    let last = frozen.view(3..);
-    assert!(format!("{frozen:?}").contains('6'));
+    let frozen = buffer.share();
+    let first = frozen.range(..3);
+    let last = frozen.range(3..);
+    assert!(format!("{frozen:?}").contains("102"));
     drop(frozen);
     drop(first);
     assert!(pool.try_acquire().is_none());
@@ -53,15 +53,16 @@ fn shared_leases_hold_storage_until_the_final_cross_thread_return() {
 }
 
 #[test]
-fn leases_outlive_the_pool_handle_and_can_be_used_as_owned_ranges() {
+fn buffers_outlive_the_pool_handle_and_can_be_used_as_owned_ranges() {
     let pool = SlotPool::new(1, 16).unwrap();
     let buffer = pool.try_acquire().unwrap();
     drop(pool);
     let range = buffer.slice(4..8);
     assert_eq!(range.as_ref(), [0; 4]);
     let buffer = range.into_inner();
-    assert!(format!("{buffer:?}").contains("16"));
-    let frozen = buffer.freeze();
+    assert!(format!("{buffer:?}").starts_with("OwnedBuffer"));
+    assert_eq!(buffer.len(), 16);
+    let frozen = buffer.share();
     assert_eq!(frozen.as_ref(), [0; 16]);
 }
 
@@ -70,23 +71,24 @@ fn leases_outlive_the_pool_handle_and_can_be_used_as_owned_ranges() {
 #[cfg_attr(miri, ignore)]
 fn abandoning_waits_and_forgetting_owners_are_safe() {
     let pool = SlotPool::new(1, 16).unwrap();
-    let lease = pool.try_acquire().unwrap();
+    let buffer = pool.try_acquire().unwrap();
     {
         let mut wait = pin!(pool.acquire());
         assert!(block_on(poll_once(wait.as_mut())).is_none());
     }
-    drop(lease);
-    let lease = pool.try_acquire().unwrap();
-    std::mem::forget(lease);
+    drop(buffer);
+    let buffer = pool.try_acquire().unwrap();
+    std::mem::forget(buffer);
     assert!(pool.try_acquire().is_none());
 }
 
-#[cfg(not(miri))]
 #[test]
-#[should_panic(expected = "buffer length out of bounds")]
-fn leases_cannot_expose_bytes_outside_the_initialized_prefix() {
-    let mut lease = SlotPool::new(1, 16).unwrap().try_acquire().unwrap();
-    lease.truncate(17);
+fn buffers_never_expose_bytes_outside_their_slot() {
+    let mut buffer = SlotPool::new(1, 16).unwrap().try_acquire().unwrap();
+    buffer.truncate(17);
+    assert_eq!(buffer.len(), 16);
+    buffer.truncate(4);
+    assert_eq!((buffer.len(), buffer.tailroom()), (4, 12));
 }
 
 #[test]
@@ -94,7 +96,7 @@ fn many_readers_return_each_slot_once() {
     let pool = SlotPool::new(4, 64).unwrap();
     for _ in 0..20 {
         let buffers: Vec<_> = (0..4)
-            .map(|_| pool.try_acquire().unwrap().freeze())
+            .map(|_| pool.try_acquire().unwrap().share())
             .collect();
         std::thread::scope(|scope| {
             for buffer in &buffers {
@@ -107,9 +109,9 @@ fn many_readers_return_each_slot_once() {
         assert!(pool.try_acquire().is_none());
         drop(buffers);
     }
-    let leases: Vec<_> = (0..4).map(|_| pool.try_acquire().unwrap()).collect();
+    let held: Vec<_> = (0..4).map(|_| pool.try_acquire().unwrap()).collect();
     assert!(pool.try_acquire().is_none());
-    drop(leases);
+    drop(held);
 }
 
 #[test]
@@ -149,8 +151,8 @@ fn concurrent_checkouts_exclusively_own_their_slots() {
                     buffer.as_mut().fill(value);
                     std::thread::yield_now();
                     assert_eq!(buffer.as_ref(), [value; 64]);
-                    let frozen = buffer.freeze();
-                    assert_eq!(frozen.view(..8).as_ref(), [value; 8]);
+                    let frozen = buffer.share();
+                    assert_eq!(frozen.range(..8).as_ref(), [value; 8]);
                 }
             });
         }
@@ -172,7 +174,7 @@ fn each_return_wakes_a_distinct_waiter_before_either_is_polled() {
         assert!(poll_once(second_waiter.as_mut()).await.is_none());
         drop((first, second));
         let first = poll_once(first_waiter.as_mut()).await.unwrap();
-        // Keep this lease: a second free slot must wake the second waiter independently.
+        // Keep this buffer: a second free slot must wake the second waiter independently.
         let second = poll_once(second_waiter.as_mut()).await.unwrap();
         assert!(pool.try_acquire().is_none());
         drop((first, second));
@@ -239,7 +241,7 @@ fn aligned_slots_share_one_slab_without_aliasing_other_live_slots() {
         first.as_mut().fill(1);
         second.as_mut().fill(2);
         third.as_mut().fill(3);
-        let retained = first.freeze();
+        let retained = first.share();
         let borrowed = retained.as_ref();
         let writable = second.as_mut();
         writable.fill(4);
@@ -247,17 +249,17 @@ fn aligned_slots_share_one_slab_without_aliasing_other_live_slots() {
         assert_eq!(third.as_ref(), [3; 257]);
         drop(pool);
         assert_eq!(writable, [4; 257]);
-        assert_eq!(retained.view(0..1).as_ref(), [1]);
+        assert_eq!(retained.range(0..1).as_ref(), [1]);
     }
 }
 
 #[test]
-fn leases_and_views_keep_their_send_and_sync_contracts() {
+fn pools_and_their_buffers_are_send_and_sync() {
     fn send_and_sync<T: Send + Sync>() {}
     fn send<T: Send>(_: T) {}
     send_and_sync::<SlotPool>();
-    send_and_sync::<base_buffer::BufferLease>();
-    send_and_sync::<base_buffer::SharedLease>();
+    send_and_sync::<base_buffer::OwnedBuffer>();
+    send_and_sync::<base_buffer::SharedBuffer>();
     let pool = SlotPool::new(1, 8).unwrap();
     send(pool.acquire());
 }
@@ -265,12 +267,12 @@ fn leases_and_views_keep_their_send_and_sync_contracts() {
 // Forgetting an owner leaks its slot claim and so the slab on purpose, which Miri's leak check reports.
 #[test]
 #[cfg_attr(miri, ignore)]
-fn forgetting_a_shared_lease_never_recycles_its_slot() {
+fn forgetting_a_shared_slot_never_recycles_its_slot() {
     let pool = SlotPool::new(2, 8).unwrap();
-    let mut lease = pool.try_acquire().unwrap();
-    lease.as_mut().fill(42);
-    let frozen = lease.freeze();
-    std::mem::forget(frozen.view(..4));
+    let mut buffer = pool.try_acquire().unwrap();
+    buffer.as_mut().fill(42);
+    let frozen = buffer.share();
+    std::mem::forget(frozen.range(..4));
     let borrowed = frozen.as_ref();
     for value in 0..8 {
         let mut other = pool.try_acquire().unwrap();
@@ -280,4 +282,103 @@ fn forgetting_a_shared_lease_never_recycles_its_slot() {
     }
     drop(pool);
     assert_eq!(borrowed, [42; 8]);
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % bound.max(1) as u64) as usize
+    }
+}
+
+// Random splits, writes, trims, clones and drops of a slot's buffer and the
+// pieces shared from it, against a model of the slot, checking every piece's
+// bytes, that a piece is unique only once nothing else holds the slot, and
+// that the slot returns at the end. Miri runs one seed, chosen with
+// MIRI_SEED, which reaches the program only with
+// `MIRIFLAGS=-Zmiri-env-forward=MIRI_SEED`.
+#[test]
+fn random_splits_keep_every_piece_intact() {
+    let (steps, seeds) = if cfg!(miri) {
+        let seed = std::env::var("MIRI_SEED").map_or(1, |seed| seed.parse().unwrap());
+        (60, seed..=seed)
+    } else {
+        (400, 1..=64)
+    };
+    const SIZE: usize = 64;
+    for seed in seeds {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15 ^ seed);
+        let pool = SlotPool::new(1, SIZE).unwrap();
+        let mut buffer = pool.try_acquire().unwrap();
+        // The slot's bytes, and where the buffer's window is in it.
+        let mut slot = [0u8; SIZE];
+        let (mut start, mut end) = (0, SIZE);
+        let mut pieces: Vec<(base_buffer::SharedBuffer, Vec<u8>)> = Vec::new();
+        let mut counter = 0u8;
+        for _ in 0..steps {
+            match random.below(7) {
+                0 => {
+                    let n = random.below(buffer.len() + 1);
+                    let piece = buffer.split_to(n).share();
+                    pieces.push((piece, slot[start..start + n].to_vec()));
+                    start += n;
+                }
+                1 => {
+                    for (offset, byte) in buffer.as_mut().iter_mut().enumerate() {
+                        counter = counter.wrapping_add(1);
+                        *byte = counter;
+                        slot[start + offset] = counter;
+                    }
+                }
+                2 if !pieces.is_empty() => {
+                    let index = random.below(pieces.len());
+                    pieces.swap_remove(index);
+                }
+                3 if !pieces.is_empty() => {
+                    let (piece, expected) = &pieces[random.below(pieces.len())];
+                    pieces.push((piece.clone(), expected.clone()));
+                }
+                4 => {
+                    let n = random.below(buffer.len() + 1);
+                    buffer.advance(n);
+                    start += n;
+                }
+                5 => {
+                    let length = random.below(buffer.len() + 2);
+                    buffer.truncate(length);
+                    end = end.min(start + length);
+                }
+                _ if !pieces.is_empty() => {
+                    // The buffer holds the slot too, so no piece is unique.
+                    let index = random.below(pieces.len());
+                    let (piece, expected) = pieces.swap_remove(index);
+                    let piece = piece.try_unique().unwrap_err();
+                    pieces.push((piece, expected));
+                }
+                _ => {}
+            }
+            assert_eq!(buffer.as_ref(), &slot[start..end]);
+            for (piece, expected) in &pieces {
+                assert_eq!(piece.as_ref(), &expected[..]);
+            }
+        }
+        drop(buffer);
+        // Alone, the last piece is unique, its own bytes and room intact.
+        if pieces.len() == 1 {
+            let (piece, expected) = pieces.pop().unwrap();
+            let copy = piece.clone();
+            let piece = piece.try_unique().unwrap_err();
+            drop(copy);
+            let mut unique = piece.try_unique().unwrap();
+            assert_eq!(unique.data(), &expected[..]);
+            assert!(unique.headroom() + unique.len() + unique.tailroom() == SIZE);
+            unique.data_mut().fill(1);
+        }
+        drop(pieces);
+        assert!(pool.try_acquire().is_some());
+    }
 }

@@ -2,11 +2,12 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::block::{Block, BytePointer};
-use crate::storage::{Class, Owner};
-use crate::{BufferLease, IoBuf, IoBufMut, ReceiveBuffer, SharedBuffer};
+use crate::storage::Owner;
+use crate::{IoBuf, IoBufMut, SharedBuffer};
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     fmt,
+    mem::ManuallyDrop,
     panic::{RefUnwindSafe, UnwindSafe},
     ptr::NonNull,
 };
@@ -20,17 +21,17 @@ use core::{
 /// tailroom, which a producer fills with [`tail_mut`](Self::tail_mut) and
 /// [`filled`](Self::filled), or a layer its trailer with
 /// [`append`](Self::append). Reading a header off the front with
-/// [`consume`](Self::consume), or a trailer off the back with
-/// [`trim`](Self::trim), gives its bytes back to the room.
+/// [`advance`](Self::advance), or a trailer off the back with
+/// [`truncate`](Self::truncate), gives its bytes back to the room.
 ///
 /// The storage is a heap block, a pool's slot or a vector, and moving the
 /// buffer never moves it. No other holder reaches the window or its room, so
 /// they are writable, though others may hold other parts of the same storage:
 /// [`split_to`](Self::split_to) gives disjoint windows of one storage, and a
 /// [`StreamBuffer`](crate::StreamBuffer) lends its spare room as one.
-/// [`share`](Self::share) freezes it into a [`SharedBuffer`] without a copy,
-/// and [`SharedBuffer::try_unique`] gives the last holder an `OwnedBuffer`
-/// back.
+/// [`share`](Self::share), or `SharedBuffer::from`, freezes it into a
+/// [`SharedBuffer`] without a copy, and [`SharedBuffer::try_unique`] gives the
+/// last holder an `OwnedBuffer` back.
 ///
 /// ```rust
 /// use base_buffer::OwnedBuffer;
@@ -52,7 +53,8 @@ use core::{
 /// let buffer: OwnedBuffer = [0u8; 16].into();
 /// ```
 pub struct OwnedBuffer {
-    pub(crate) owner: Owner,
+    // Dropped by the buffer's own drop, which returns a pool slot inline.
+    pub(crate) owner: ManuallyDrop<Owner>,
     // The window's first byte, derived from the storage so that it may be
     // written, and the room around it, all initialized.
     pub(crate) address: BytePointer,
@@ -66,7 +68,7 @@ impl OwnedBuffer {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            owner: Owner::Static,
+            owner: ManuallyDrop::new(Owner::Static),
             address: BytePointer::DANGLING,
             length: 0,
             headroom: 0,
@@ -75,15 +77,15 @@ impl OwnedBuffer {
     }
 
     /// An empty window with `headroom` bytes of room before it and at least
-    /// `capacity` after it, in a heap block of its own, zeroed.
+    /// `tailroom` after it, in a heap block of its own, zeroed.
     ///
     /// # Panics
     ///
     /// When the size cannot be represented; when it cannot be allocated, the
     /// allocation error handler is called, as for a vector.
-    pub fn with_room(headroom: usize, capacity: usize) -> Self {
+    pub fn with_room(headroom: usize, tailroom: usize) -> Self {
         let size = headroom
-            .checked_add(capacity)
+            .checked_add(tailroom)
             .expect("buffer size overflow");
         let block = Block::allocate_zeroed(size);
         let bytes = block.bytes();
@@ -112,7 +114,7 @@ impl OwnedBuffer {
         tailroom: usize,
     ) -> Self {
         Self {
-            owner,
+            owner: ManuallyDrop::new(owner),
             address,
             length,
             headroom,
@@ -224,37 +226,24 @@ impl OwnedBuffer {
     ///
     /// When `n` is longer than the window.
     #[inline]
-    pub fn consume(&mut self, n: usize) {
-        assert!(n <= self.length, "consumed past the window");
+    pub fn advance(&mut self, n: usize) {
+        assert!(n <= self.length, "advancing past the window");
         // SAFETY: within the window.
         self.address = BytePointer(unsafe { self.address.add(n) });
         self.length -= n;
         self.headroom += n;
     }
 
-    /// Drop `n` bytes from the back of the window into the tailroom, as a
-    /// layer reading its trailer does.
-    ///
-    /// # Panics
-    ///
-    /// When `n` is longer than the window.
-    #[inline]
-    pub fn trim(&mut self, n: usize) {
-        assert!(n <= self.length, "trimmed past the window");
-        self.length -= n;
-        self.tailroom += n;
-    }
-
     /// Keep only the first `length` bytes of the window, the rest becoming
-    /// tailroom, as a read that filled only `length` bytes leaves it.
-    ///
-    /// # Panics
-    ///
-    /// When `length` is longer than the window.
+    /// tailroom, as a read that filled only `length` bytes leaves it, or a
+    /// layer reading its trailer off the back; no effect when `length` is
+    /// not shorter than the window.
     #[inline]
     pub fn truncate(&mut self, length: usize) {
-        assert!(length <= self.length, "truncated past the window");
-        self.trim(self.length - length);
+        if length < self.length {
+            self.tailroom += self.length - length;
+            self.length = length;
+        }
     }
 
     /// Split off the first `n` bytes of the window, with the headroom before
@@ -267,7 +256,7 @@ impl OwnedBuffer {
     pub fn split_to(&mut self, n: usize) -> Self {
         assert!(n <= self.length, "split past the window");
         let front = Self {
-            owner: self.owner.share(),
+            owner: ManuallyDrop::new(self.owner.share()),
             address: self.address,
             length: n,
             headroom: self.headroom,
@@ -284,18 +273,21 @@ impl OwnedBuffer {
     /// allocation; the room goes with the buffer.
     #[inline]
     pub fn share(self) -> SharedBuffer {
-        let mut this = core::mem::ManuallyDrop::new(self);
+        let mut this = ManuallyDrop::new(self);
         SharedBuffer {
-            owner: core::mem::replace(&mut this.owner, Owner::Static),
+            // SAFETY: the owner is taken once, and the buffer, never dropped,
+            // uses it no more.
+            owner: ManuallyDrop::new(unsafe { ManuallyDrop::take(&mut this.owner) }),
             address: this.address,
             length: this.length,
         }
     }
+}
 
-    /// How costly the storage is to keep alive.
-    #[inline]
-    pub fn class(&self) -> Class {
-        self.owner.class()
+impl Drop for OwnedBuffer {
+    #[inline(always)]
+    fn drop(&mut self) {
+        crate::storage::drop_owner(&mut self.owner);
     }
 }
 
@@ -314,27 +306,6 @@ impl From<Vec<u8>> for OwnedBuffer {
         // into its `Arc` does not invalidate it.
         let address = BytePointer(NonNull::new(bytes.as_mut_ptr()).expect("a vector's address"));
         Self::from_parts(Owner::Vec(Arc::new(bytes)), address, length, 0, 0)
-    }
-}
-
-impl From<BufferLease> for OwnedBuffer {
-    /// The lease's range as the window, without a copy, with the rest of its
-    /// slot after it as tailroom, and before it as headroom unless views
-    /// split from the lease hold it. The slot returns to its pool once
-    /// nothing holds it.
-    fn from(lease: BufferLease) -> Self {
-        let (slot, base, start, end, joint) = lease.into_slot();
-        let capacity = slot.capacity();
-        // SAFETY: the range is within the slot.
-        let address = BytePointer(unsafe { base.add(start) });
-        let headroom = if joint { 0 } else { start };
-        Self::from_parts(
-            Owner::Slot(slot),
-            address,
-            end - start,
-            headroom,
-            capacity - end,
-        )
     }
 }
 
@@ -358,20 +329,6 @@ impl AsMut<[u8]> for OwnedBuffer {
 unsafe impl IoBuf for OwnedBuffer {}
 // SAFETY: as for `IoBuf`; the buffer is the window's only writer.
 unsafe impl IoBufMut for OwnedBuffer {}
-
-impl ReceiveBuffer for OwnedBuffer {
-    type Frozen = SharedBuffer;
-
-    #[inline]
-    fn truncate(&mut self, length: usize) {
-        OwnedBuffer::truncate(self, length);
-    }
-
-    #[inline]
-    fn freeze(self) -> SharedBuffer {
-        self.share()
-    }
-}
 
 // The buffer's bytes are reached only through its window, never through its
 // owner, which is only shared and dropped, so a panic leaves nothing
