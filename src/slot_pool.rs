@@ -1,6 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use crate::storage::{Class, StorageTable};
 use crate::{BufferLease, BufferPoolOptions, BufferPoolOptionsError};
 use alloc::{boxed::Box, sync::Arc, vec};
 use core::{
@@ -377,6 +378,69 @@ impl Slab {
 fn too_many_readers(readers: &AtomicUsize) -> ! {
     readers.fetch_sub(1, Ordering::Relaxed);
     panic!("too many holders of one pool slot");
+}
+
+// The table of a pool slot's operations, through which `OwnedBuffer`,
+// `SharedBuffer` and `StreamBuffer` hold slots as counted holders, in the
+// slot's readers, as a lease holding its slot jointly with views does.
+pub(crate) static SLOT_TABLE: StorageTable = StorageTable {
+    retain: slot_retain,
+    release: slot_release,
+    is_unique: slot_is_unique,
+    capacity: slot_capacity,
+    base: slot_base,
+    class: Class::Bounded,
+    available: slot_available,
+};
+
+// SAFETY, for each: `state` is a slab, and `index` a slot of it that the
+// caller holds as one of its counted holders, which keeps the slab alive.
+unsafe fn slot_retain(state: NonNull<()>, index: usize) {
+    // SAFETY: as above.
+    unsafe { state.cast::<Slab>().as_ref() }.retain(index);
+}
+
+unsafe fn slot_release(state: NonNull<()>, index: usize) {
+    let slab = state.cast::<Slab>();
+    // SAFETY: as above.
+    let readers = unsafe { &slab.as_ref().slots[index].readers };
+    // A holder the count shows alone is the last without a read-modify-write,
+    // as for a heap block: no other holder is left to share the slot, and the
+    // acquire load orders every earlier holder's accesses before the return.
+    if readers.load(Ordering::Acquire) == 1 {
+        readers.store(0, Ordering::Relaxed);
+        // SAFETY: the last counted holder returns the slot's claim.
+        unsafe { Slab::release(slab, index) };
+    } else {
+        // SAFETY: a counted holder.
+        unsafe { Slab::release_reader(slab, index) };
+    }
+}
+
+unsafe fn slot_is_unique(state: NonNull<()>, index: usize) -> bool {
+    // SAFETY: as above.
+    unsafe { state.cast::<Slab>().as_ref() }.slots[index]
+        .readers
+        .load(Ordering::Acquire)
+        == 1
+}
+
+unsafe fn slot_capacity(state: NonNull<()>, _index: usize) -> usize {
+    // SAFETY: as above.
+    unsafe { state.cast::<Slab>().as_ref() }.size
+}
+
+unsafe fn slot_base(state: NonNull<()>, index: usize) -> NonNull<u8> {
+    // SAFETY: as above; a slot's payload is within the slab's allocation.
+    unsafe { NonNull::new_unchecked(state.cast::<Slab>().as_ref().pointer(index)) }
+}
+
+unsafe fn slot_available(state: NonNull<()>) -> bool {
+    // SAFETY: as above.
+    unsafe { state.cast::<Slab>().as_ref() }
+        .free
+        .iter()
+        .any(|word| word.load(Ordering::Relaxed) & AVAILABLE != 0)
 }
 
 #[cfg(test)]

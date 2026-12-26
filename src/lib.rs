@@ -8,10 +8,13 @@
 //!   a cursor, which reads fill and parsers read in place, and from whose
 //!   front data that must outlive it leaves as [`SharedBuffer`], shared when
 //!   large and copied when small. Completion-based reads borrow its spare room
-//!   as a [`StreamBufferLoan`].
+//!   as an [`OwnedBuffer`].
+//! - [`OwnedBuffer`] is a unique, writable window over stable storage, with
+//!   room before and after it, which a protocol writes its payload into and
+//!   frames in place, as the [`Reserve`] its [`Provider`] declares allows.
 //! - [`SharedBuffer`] is a window of bytes shared without copying, from a
-//!   stream buffer's storage, a pool's shared leases, vectors, `Arc`s or
-//!   static slices.
+//!   stream buffer's storage, an owned buffer frozen, a pool's shared leases,
+//!   vectors, `Arc`s or static slices.
 //! - [`BufferList`] is an ordered list of segments a writer fills and a
 //!   vectored write sends in one transfer: shared buffers, and the writer's
 //!   own data, written into storage of the list's own, anywhere among them.
@@ -27,7 +30,9 @@
 //! - [`SlotPool`] is a bounded pool of fixed-size slots in one slab, which
 //!   lends them as [`BufferLease`]s, unique and writable, shared as
 //!   [`SharedLease`]s. A [`Provider`] gives stream buffers and lists a pool's
-//!   slots to take their storage from.
+//!   slots, or other segments, to take their storage from; each kind of
+//!   storage has its [`Class`], how costly it is to keep alive, which decides
+//!   whether kept data shares it or is copied.
 //!
 //! The scheduler's primitives, `read_into`, owned reads and its buffer pool,
 //! stay simple and unopinionated; when to share and when to copy is this
@@ -64,11 +69,14 @@ mod io_buf;
 mod io_buf_mut;
 mod io_buf_sequence;
 mod io_buf_sequence_mut;
+mod owned_buffer;
 mod provider;
 mod receive_buffer;
+mod reserve;
 mod shared_buffer;
 mod shared_lease;
 mod slot_pool;
+mod storage;
 mod stream_buffer;
 
 pub use buffer_lease::BufferLease;
@@ -79,12 +87,15 @@ pub use io_buf::IoBuf;
 pub use io_buf_mut::IoBufMut;
 pub use io_buf_sequence::IoBufSequence;
 pub use io_buf_sequence_mut::IoBufSequenceMut;
-pub use provider::Provider;
+pub use owned_buffer::OwnedBuffer;
+pub use provider::{Heap, Layer, Provider};
 pub use receive_buffer::ReceiveBuffer;
+pub use reserve::Reserve;
 pub use shared_buffer::SharedBuffer;
 pub use shared_lease::SharedLease;
 pub use slot_pool::SlotPool;
-pub use stream_buffer::{StreamBuffer, StreamBufferLoan};
+pub use storage::Class;
+pub use stream_buffer::StreamBuffer;
 
 /// Compiles and runs the readme examples as doctests.
 #[cfg(doctest)]

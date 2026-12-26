@@ -21,6 +21,17 @@ impl SharedLease {
         Self { slab, index, range }
     }
 
+    /// The shared lease's hold on its slot, as a counted holder of it.
+    #[inline]
+    pub(crate) fn into_slot(self) -> crate::storage::Slot {
+        let this = core::mem::ManuallyDrop::new(self);
+        crate::storage::Slot {
+            table: &crate::slot_pool::SLOT_TABLE,
+            state: this.slab.cast(),
+            index: this.index,
+        }
+    }
+
     /// Retain an independently owned range without copying payload bytes or allocating a reference-count wrapper.
     pub fn view(&self, range: impl RangeBounds<usize>) -> BufferSlice<Self> {
         self.clone().slice(range)

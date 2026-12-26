@@ -209,5 +209,5 @@ fn the_buffers_are_unwind_safe() {
     both::<base_buffer::SharedBuffer>();
     both::<base_buffer::BufferList>();
     both::<base_buffer::StreamBuffer>();
-    both::<base_buffer::StreamBufferLoan>();
+    both::<base_buffer::OwnedBuffer>();
 }

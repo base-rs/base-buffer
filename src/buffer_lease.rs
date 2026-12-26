@@ -33,6 +33,30 @@ impl BufferLease {
         }
     }
 
+    /// The lease's hold on its slot, as a counted holder of it, with the
+    /// slot's first byte, the lease's range in it, and whether views split
+    /// from the lease hold the slot's front.
+    #[inline]
+    pub(crate) fn into_slot(mut self) -> (crate::storage::Slot, NonNull<u8>, usize, usize, bool) {
+        let slab = self.slab.take().expect("a lease's slab");
+        // SAFETY: the lease holds the slot, and so the slab.
+        let slab_ref = unsafe { slab.as_ref() };
+        if !self.joint {
+            // The lease becomes the slot's one counted holder.
+            slab_ref.slots[self.index]
+                .readers
+                .store(1, Ordering::Relaxed);
+        }
+        // SAFETY: the slot's payload starts there, within the slab.
+        let base = unsafe { NonNull::new_unchecked(slab_ref.pointer(self.index)) };
+        let slot = crate::storage::Slot {
+            table: &crate::slot_pool::SLOT_TABLE,
+            state: slab.cast(),
+            index: self.index,
+        };
+        (slot, base, self.start, self.end, self.joint)
+    }
+
     #[inline]
     fn slab(&self) -> &Slab {
         // SAFETY: A lease that has not been consumed owns, alone or jointly, a claim on its slot, which keeps the slab alive.

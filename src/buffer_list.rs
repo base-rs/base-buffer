@@ -170,9 +170,10 @@ impl BufferList {
         }
     }
 
-    /// Take the own storage from `provider`'s slots when one is free and
-    /// large enough, and from the heap otherwise.
-    pub fn with_provider(mut self, provider: impl Provider) -> Self {
+    /// Take the own storage from `provider` when it has a segment free and
+    /// large enough, and from the heap otherwise, as
+    /// [`StreamBuffer::with_provider`] does.
+    pub fn with_provider<P: Provider + Send + Sync + 'static>(mut self, provider: P) -> Self {
         self.own = core::mem::take(&mut self.own).with_provider(provider);
         self
     }

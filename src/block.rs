@@ -3,7 +3,7 @@
 
 //! Heap storage behind [`StreamBuffer`](crate::StreamBuffer),
 //! [`SharedBuffer`](crate::SharedBuffer) and
-//! [`StreamBufferLoan`](crate::StreamBufferLoan): blocks counted by their
+//! [`OwnedBuffer`](crate::OwnedBuffer): blocks counted by their
 //! holders in the same allocation. No holder reaches a whole block: each
 //! reaches only the range it was given, so a stream buffer writing after the
 //! ranges it shared never aliases a reader.
@@ -135,6 +135,28 @@ impl Block {
             units,
         )))
         .cast::<u8>();
+        // SAFETY: the allocation is new, of `units` units.
+        Self {
+            header: unsafe { Self::header_in(start, units) },
+        }
+    }
+
+    /// A new block of at least `capacity` bytes, as
+    /// [`allocate`](Self::allocate) makes it, with its bytes zeroed.
+    ///
+    /// # Panics
+    ///
+    /// As for `allocate`.
+    pub(crate) fn allocate_zeroed(capacity: usize) -> Self {
+        let units = units_for(capacity).expect("block size overflow");
+        // SAFETY: the layout of `units` units, which `units_for` bounds, is
+        // not empty.
+        let layout = unsafe { layout(units) };
+        // SAFETY: as above.
+        let start = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        let Some(start) = NonNull::new(start) else {
+            alloc::alloc::handle_alloc_error(layout)
+        };
         // SAFETY: the allocation is new, of `units` units.
         Self {
             header: unsafe { Self::header_in(start, units) },
