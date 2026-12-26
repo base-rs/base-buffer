@@ -72,6 +72,12 @@ impl Waiters {
         }
     }
 
+    // Whether no waiter is listed.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.list.lock().head.is_none()
+    }
+
     // Wake the waiter that has waited longest, if any waits.
     pub(crate) fn notify_one(&self) {
         let mut list = self.list.lock();
@@ -169,10 +175,12 @@ impl<'a> Waiter<'a> {
             // SAFETY: As above.
             unsafe {
                 if (*node).notified {
-                    // Notified while the clone was made.
+                    // Notified while the clone was made. Seen only after the
+                    // unused clone is dropped, so that if its drop panics the
+                    // waiter is still notified, and passes it on when dropped.
                     drop(list);
-                    (*node).linked = false;
                     drop(waker);
+                    (*node).linked = false;
                     return true;
                 }
                 let previous = core::mem::replace(&mut (*node).waker, waker);

@@ -126,22 +126,41 @@ fn a_waiter_polled_through_another_waker_keeps_its_place() {
 }
 
 // A waker whose clone notifies `waiters`, as a return on another thread
-// might while the waiter clones it outside the lock.
-fn notifying(waiters: &Waiters) -> Waker {
+// might while the waiter clones it outside the lock. With `panicking`, the
+// clone panics when dropped.
+fn notifying(waiters: &Waiters, panicking: bool) -> Waker {
     use core::task::{RawWaker, RawWakerVTable};
-    // The clone is a waker with no list, which notifies nothing.
-    unsafe fn clone(data: *const ()) -> RawWaker {
+    // Notify, unless the waker is a clone, which has no list.
+    unsafe fn notify(data: *const ()) {
         // SAFETY: The data is null or the waiters, which outlive the waker.
         if let Some(waiters) = unsafe { data.cast::<Waiters>().as_ref() } {
             waiters.notify_one();
         }
-        RawWaker::new(core::ptr::null(), &VTABLE)
+    }
+    unsafe fn clone(data: *const ()) -> RawWaker {
+        unsafe { notify(data) };
+        RawWaker::new(core::ptr::null(), &QUIET)
+    }
+    unsafe fn clone_panicking(data: *const ()) -> RawWaker {
+        unsafe { notify(data) };
+        RawWaker::new(core::ptr::null(), &PANICKING)
     }
     unsafe fn ignore(_: *const ()) {}
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, ignore, ignore, ignore);
+    unsafe fn panic_on_drop(_: *const ()) {
+        panic!("the clone dropped");
+    }
+    static QUIET: RawWakerVTable = RawWakerVTable::new(clone, ignore, ignore, ignore);
+    static NOTIFYING_PANICKING: RawWakerVTable =
+        RawWakerVTable::new(clone_panicking, ignore, ignore, ignore);
+    static PANICKING: RawWakerVTable = RawWakerVTable::new(clone, ignore, ignore, panic_on_drop);
+    let vtable = if panicking {
+        &NOTIFYING_PANICKING
+    } else {
+        &QUIET
+    };
     let data = (waiters as *const Waiters).cast();
-    // SAFETY: The vtable's functions honour the waker contract trivially.
-    unsafe { Waker::from_raw(RawWaker::new(data, &VTABLE)) }
+    // SAFETY: The vtables' functions honour the waker contract trivially.
+    unsafe { Waker::from_raw(RawWaker::new(data, vtable)) }
 }
 
 // Notified while it clones another waker, outside the lock, a waiter sees
@@ -151,10 +170,32 @@ fn a_waiter_notified_while_cloning_another_waker_sees_it() {
     let waiters = Waiters::new();
     let mut waiter = core::pin::pin!(Waiter::new(&waiters));
     assert!(!wait(waiter.as_mut(), Waker::noop()));
-    let notifying = notifying(&waiters);
+    let notifying = notifying(&waiters, false);
     assert!(wait(waiter.as_mut(), &notifying));
     assert!(!wait(waiter.as_mut(), Waker::noop()));
     assert_eq!(order(&waiters, &[waiter.node.get()]), [0]);
+}
+
+// Notified while it clones another waker, a waiter whose unused clone
+// panics when dropped still holds the notification, and passes it on to the
+// waiter behind when the unwind drops it.
+#[test]
+fn a_waiter_whose_unused_clone_panics_passes_its_notification_on() {
+    let waiters = Waiters::new();
+    let (count, waker) = counting();
+    let mut waiter = Box::pin(Waiter::new(&waiters));
+    let mut behind = core::pin::pin!(Waiter::new(&waiters));
+    assert!(!wait(waiter.as_mut(), Waker::noop()));
+    assert!(!wait(behind.as_mut(), &waker));
+    let notifying = notifying(&waiters, true);
+    let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait(waiter.as_mut(), &notifying)
+    }));
+    assert!(waited.is_err());
+    drop(waiter);
+    assert_eq!(count.0.load(Ordering::Relaxed), 1);
+    assert!(wait(behind.as_mut(), &waker));
+    assert!(waiters.is_empty());
 }
 
 // A notified waiter dropped before seeing its notification passes it on.

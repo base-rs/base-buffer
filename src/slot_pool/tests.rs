@@ -493,4 +493,5 @@ fn a_waker_panicking_in_its_drop_leaves_the_list_intact() {
     drop(held);
     let lease = block_on(behind);
     assert_eq!(lease.as_ref(), [0; 8]);
+    assert!(pool.0.slab.waiters.is_empty(), "the list kept a stale node");
 }
