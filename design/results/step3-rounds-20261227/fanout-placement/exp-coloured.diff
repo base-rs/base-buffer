@@ -1,0 +1,124 @@
+diff --git a/src/block.rs b/src/block.rs
+index ed99922..bafab33 100644
+--- a/src/block.rs
++++ b/src/block.rs
+@@ -9,7 +9,7 @@
+ //! ranges it shared never aliases a reader.
+ 
+ use alloc::{
+-    alloc::{Layout, dealloc, realloc},
++    alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc},
+     boxed::Box,
+ };
+ use core::{
+@@ -76,6 +76,59 @@ pub(crate) const HEADER: usize = size_of::<Header>();
+ // ones before it are the bytes.
+ const UNIT: usize = HEADER;
+ 
++// EXPERIMENT: blocks of at least a page are page-aligned, their bytes
++// starting a colour of 64 bytes times one of 60 after the page's start, by
++// turns, so that no frame of up to 320 bytes at their front crosses a page
++// and blocks spread over the cache's sets.
++const PAGE: usize = 4096;
++const COLOURS: usize = 60;
++static NEXT_COLOUR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
++
++#[inline]
++fn coloured(units: usize) -> bool {
++    units * UNIT >= PAGE
++}
++
++// A coloured allocation's layout: the colour, then the units.
++#[inline]
++fn coloured_layout(colour: usize, units: usize) -> Layout {
++    Layout::from_size_align(colour + units * UNIT, PAGE).expect("block layout")
++}
++
++// Allocate `units` units, coloured when large, returning the bytes' start,
++// or the layout the allocator refused.
++#[inline]
++fn try_allocate_units(units: usize, zeroed: bool) -> Result<NonNull<u8>, Layout> {
++    let (colour, layout) = if coloured(units) {
++        let colour = NEXT_COLOUR.fetch_add(1, Ordering::Relaxed) % COLOURS * 64;
++        (colour, coloured_layout(colour, units))
++    } else {
++        // SAFETY: `units_for` bounds the units.
++        (0, unsafe { layout(units) })
++    };
++    // SAFETY: the layout has a nonzero size.
++    let base = unsafe { if zeroed { alloc::alloc::alloc_zeroed(layout) } else { alloc(layout) } };
++    // SAFETY: the colour is within the allocation.
++    NonNull::new(base).map(|base| unsafe { base.add(colour) }).ok_or(layout)
++}
++
++#[inline]
++fn allocate_units(units: usize, zeroed: bool) -> NonNull<u8> {
++    try_allocate_units(units, zeroed).unwrap_or_else(|layout| handle_alloc_error(layout))
++}
++
++// Free the allocation whose `units` units start at `bytes`.
++#[inline]
++unsafe fn free_units(bytes: NonNull<u8>, units: usize) {
++    if coloured(units) {
++        let colour = bytes.as_ptr() as usize % PAGE;
++        // SAFETY: the allocation starts `colour` bytes before, on a page.
++        unsafe { dealloc(bytes.as_ptr().sub(colour), coloured_layout(colour, units)) };
++    } else {
++        unsafe { dealloc(bytes.as_ptr(), layout(units)) };
++    }
++}
++
+ // The units holding a header and at least `capacity` bytes, if their bytes'
+ // units fit in the header and the whole in an allocation.
+ #[inline]
+@@ -138,10 +191,7 @@ impl Block {
+         let units = units_for(capacity).expect("block size overflow");
+         // A boxed slice of `units` units has the layout of exactly that many,
+         // which the block frees and reallocates it with.
+-        let start = NonNull::from(Box::leak(Box::<[MaybeUninit<Header>]>::new_uninit_slice(
+-            units,
+-        )))
+-        .cast::<u8>();
++        let start = allocate_units(units, false);
+         // SAFETY: the allocation is new, of `units` units.
+         Self {
+             header: unsafe { Self::header_in(start, units) },
+@@ -161,8 +211,7 @@ impl Block {
+         // Zeroed words of a unit each have the layout of exactly `units`
+         // units, as `allocate`'s boxed slice does, and are allocated zeroed
+         // rather than written.
+-        let start =
+-            NonNull::from(Box::leak(alloc::vec![0u64; units].into_boxed_slice())).cast::<u8>();
++        let start = allocate_units(units, true);
+         // SAFETY: the allocation is new, of `units` units.
+         Self {
+             header: unsafe { Self::header_in(start, units) },
+@@ -242,8 +291,17 @@ impl Block {
+         // the layout of its units, and the new size, of units `units_for`
+         // bounds, is not zero. A failed reallocation leaves it as it was.
+         unsafe {
+-            let start = realloc(self.bytes().0.as_ptr(), layout(self.units()), wanted * UNIT);
+-            let start = NonNull::new(start).ok_or(ResizeError)?;
++            let units = self.units();
++            let start = if coloured(units) || coloured(wanted) {
++                // EXPERIMENT: a new allocation and a copy when either is coloured.
++                let start = try_allocate_units(wanted, false).map_err(|_| ResizeError)?;
++                core::ptr::copy_nonoverlapping(self.bytes().0.as_ptr(), start.as_ptr(), self.capacity().min((wanted - 1) * UNIT));
++                free_units(self.bytes().0, units);
++                start
++            } else {
++                let start = realloc(self.bytes().0.as_ptr(), layout(units), wanted * UNIT);
++                NonNull::new(start).ok_or(ResizeError)?
++            };
+             self.header = Self::header_in(start, wanted);
+         }
+         Ok(())
+@@ -294,7 +352,7 @@ impl Block {
+         let this = core::mem::ManuallyDrop::new(self);
+         // SAFETY: the last handle frees the allocation, once, with the
+         // layout of its units.
+-        unsafe { dealloc(this.bytes().0.as_ptr(), layout(this.units())) };
++        unsafe { free_units(this.bytes().0, this.units()) };
+     }
+ }
+ 

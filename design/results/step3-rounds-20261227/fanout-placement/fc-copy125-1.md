@@ -1,0 +1,21 @@
+copy/125/1: counts a send, median of 3 (cycles: all groups)
+| event | main | step3 | r2 |
+| --- | --- | --- | --- |
+| cycles | 56.212 | 80.115 | 78.289 |
+| instructions | 293.013 | 287.018 | 292.017 |
+| ex_ret_brn_misp | 0.000 | 0.000 | 0.000 |
+| de_no_dispatch_per_slot.backend_stalls | 129.722 | 342.209 | 301.733 |
+| de_no_dispatch_per_slot.no_ops_from_frontend | 35.213 | 22.117 | 44.385 |
+| ls_bad_status2.stli_other | 2.583 | 5.953 | 3.991 |
+| de_dispatch_stall_cycle_dynamic_tokens_part1.store_queue_rsrc_stall | 0.971 | 14.333 | 31.773 |
+| de_dispatch_stall_cycle_dynamic_tokens_part1.load_queue_rsrc_stall | 0.000 | 0.000 | 0.000 |
+| ls_dispatch.store_dispatch | 68.007 | 67.009 | 68.008 |
+| ls_any_fills_from_sys.all | 0.000 | 0.000 | 0.000 |
+| l2_cache_req_stat.ic_dc_miss_in_l2 | 0.000 | 0.000 | 0.000 |
+| ls_any_fills_from_sys.far_all | 0.000 | 0.000 | 0.000 |
+| ls_l1_d_tlb_miss.all | 0.000 | 0.000 | 0.000 |
+| ex_no_retire.load_not_complete | 17.036 | 41.791 | 41.134 |
+| ex_no_retire.not_complete | 17.039 | 42.036 | 41.137 |
+| ls_alloc_mab_count | 0.013 | 0.015 | 0.019 |
+| ex_ret_brn | 56.003 | 57.004 | 57.004 |
+| IPC | 5.21 | 3.58 | 3.73 |
