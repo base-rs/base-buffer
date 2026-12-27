@@ -9,12 +9,12 @@ Candidate: base-buffer `f5e1946`, base-scheduler `0d257d3`, base-http `ea47a0ae`
 - **Client path re-timed:** passes. All four ranges overlap. The candidate's median is equal or better in all four: default +9.6% req/s and −6.3% CPU, aligned +0.4% and −0.9%.
 - **cg1 counts:** pass, 48 of 48 at or below main's spread.
 - **cg1-aligned counts:** **one miss** in 48: client `hello/32/base-connection/False/False`, candidate median 8,874.0 against main's maximum 8,852.9, 21.1 above main's spread (+89.5 against main's median, +1.0%).
-- **That case is bimodal in both builds:** every repeat lands near 8,400–8,520 or near 8,780–8,930.
+- **That case is bimodal in both builds:** every repeat lands near 8,400–8,530 or near 8,780–8,930.
   - main: 8,512.1, 8,521.7 | 8,784.5, 8,790.5, 8,852.9;
   - candidate: 8,408.6 | 8,787.9, 8,874.0, 8,876.4, 8,926.9.
   - Each build has three or four of its five repeats in the upper mode; the medians are both upper-mode values.
   - In the same round's cg1 build, the candidate's median is 8,386.6 against main's 8,424.8 (−38.2).
-  - Earlier rounds counted it at or below main: round 2 aligned −22.3 (default build), round 2 default −187.6, round 1 local cg1 −110.3 and −68.1.
+  - Earlier rounds, counted on hana in the normal builds: round 1 default −160.9, round 1 aligned +100.6 (within main's spread), round 2 default −187.6, round 2 aligned −22.3. Round 1's local single-unit count (diagnosis section 4): −110.3 default, −68.1 aligned.
 
 ## Instructions a request, cg1 (5 repeats a build)
 

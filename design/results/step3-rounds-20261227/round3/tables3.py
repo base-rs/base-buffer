@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # Round 3's gate: cg1 and cg1-aligned counts (candidate median at or below
 # main's maximum) and the client path's ranges (overlap).
+# Usage: tables3.py DIR, DIR holding cg1.jsonl, cg1-aligned.jsonl and client/*.log
+# (in this repository, the directory beside this script).
 import collections, glob, json, re, statistics as st, sys
 R = sys.argv[1]
 out = []
@@ -8,7 +10,7 @@ fails = []
 def cell(v): return f"{st.median(v):,.1f} ({min(v):,.1f}–{max(v):,.1f})"
 for kind in ("cg1", "cg1-aligned"):
     d = collections.defaultdict(list)
-    for l in open(f"{R}/counts/{kind}.jsonl"):
+    for l in open(f"{R}/{kind}.jsonl"):
         r = json.loads(l); d[(r["workload"], r["case"], r["build"])].append(r["instructions_u"])
     cases = sorted({(w, c) for w, c, _ in d}, key=lambda x: (["hello", "client", "proxy"].index(x[0]), x[1]))
     out += [f"## Instructions a request, {kind} (5 repeats a build)", "",
