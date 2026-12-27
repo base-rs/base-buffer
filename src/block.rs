@@ -3,7 +3,7 @@
 
 //! Heap storage behind [`StreamBuffer`](crate::StreamBuffer),
 //! [`SharedBuffer`](crate::SharedBuffer) and
-//! [`StreamBufferLoan`](crate::StreamBufferLoan): blocks counted by their
+//! [`OwnedBuffer`](crate::OwnedBuffer): blocks counted by their
 //! holders in the same allocation. No holder reaches a whole block: each
 //! reaches only the range it was given, so a stream buffer writing after the
 //! ranges it shared never aliases a reader.
@@ -46,13 +46,15 @@ impl BytePointer {
     }
 }
 
-// The most holders a block has at once: sharing past it panics, having
-// undone its count, long before the count could wrap. Unit tests reach it
-// through real clones.
+// The most holders a pool's slot, a block or a vector has at once: sharing
+// past it panics, having undone its count, long before the count could wrap.
+// Half the count's range, as `Arc` bounds its own, so that the test is the
+// sign of the count before the increment. Unit tests reach it through real
+// clones.
 #[cfg(not(test))]
-const COUNT_LIMIT: u32 = i32::MAX as u32;
+pub(crate) const COUNT_LIMIT: u32 = 1 << 31;
 #[cfg(test)]
-const COUNT_LIMIT: u32 = 128;
+pub(crate) const COUNT_LIMIT: u32 = 128;
 
 // Eight bytes, after the bytes, so that a block of a common size, such as a
 // copied kilobyte, stays within the allocator's size class for that size
@@ -63,6 +65,8 @@ struct Header {
     // The units before the header, so at most 32 GiB of bytes.
     units: u32,
 }
+
+const _: () = assert!(core::mem::offset_of!(Header, count) == 0);
 
 pub(crate) const HEADER: usize = size_of::<Header>();
 
@@ -100,7 +104,10 @@ pub(crate) struct ResizeError;
 /// One counted handle to a heap block: its bytes, then a count of its
 /// holders, in one allocation, so that the bytes start where the allocation
 /// does, aligned to the header's eight bytes. The bytes start uninitialized; a stream
-/// buffer initializes them before anyone reads them.
+/// buffer initializes them before anyone reads them. Transparent, so that the
+/// pointer is an owner's first word after its tag, and the count the header's
+/// first field, as `Owner::count` reads them.
+#[repr(transparent)]
 pub(crate) struct Block {
     header: NonNull<Header>,
 }
@@ -135,6 +142,27 @@ impl Block {
             units,
         )))
         .cast::<u8>();
+        // SAFETY: the allocation is new, of `units` units.
+        Self {
+            header: unsafe { Self::header_in(start, units) },
+        }
+    }
+
+    /// A new block of at least `capacity` bytes, as
+    /// [`allocate`](Self::allocate) makes it, with its bytes zeroed.
+    ///
+    /// # Panics
+    ///
+    /// As for `allocate`.
+    pub(crate) fn allocate_zeroed(capacity: usize) -> Self {
+        const _: () =
+            assert!(UNIT == size_of::<u64>() && align_of::<Header>() == align_of::<u64>());
+        let units = units_for(capacity).expect("block size overflow");
+        // Zeroed words of a unit each have the layout of exactly `units`
+        // units, as `allocate`'s boxed slice does, and are allocated zeroed
+        // rather than written.
+        let start =
+            NonNull::from(Box::leak(alloc::vec![0u64; units].into_boxed_slice())).cast::<u8>();
         // SAFETY: the allocation is new, of `units` units.
         Self {
             header: unsafe { Self::header_in(start, units) },
@@ -203,21 +231,6 @@ impl Block {
         self.header().count.load(Ordering::Acquire) == 1
     }
 
-    /// Another handle to the same block.
-    ///
-    /// # Panics
-    ///
-    /// Past the count's limit, having undone the count.
-    #[inline]
-    pub(crate) fn share(&self) -> Self {
-        if self.header().count.fetch_add(1, Ordering::Relaxed) >= COUNT_LIMIT {
-            too_many_holders(&self.header().count);
-        }
-        Self {
-            header: self.header,
-        }
-    }
-
     /// Reallocate the block, unique, to at least `capacity` bytes, rounded up
     /// to whole units, keeping its first bytes; addresses into the old block
     /// become invalid. When the size cannot be represented or allocated, the
@@ -238,13 +251,13 @@ impl Block {
 }
 
 // Undo an increment past the count's limit, then panic. The holders already
-// counted keep the count above one, so the decrement never frees the block;
-// increments racing this one each undo their own.
+// counted keep the count above one, so the decrement never frees the block
+// or vector; increments racing this one each undo their own.
 #[cold]
 #[inline(never)]
-fn too_many_holders(count: &AtomicU32) -> ! {
+pub(crate) fn too_many_holders(count: &AtomicU32) -> ! {
     count.fetch_sub(1, Ordering::Relaxed);
-    panic!("too many holders of one block");
+    panic!("too many holders of one block or vector");
 }
 
 impl Drop for Block {
@@ -261,10 +274,27 @@ impl Drop for Block {
         if header.count.load(Ordering::Acquire) == 1
             || header.count.fetch_sub(1, Ordering::AcqRel) == 1
         {
-            // SAFETY: the last handle frees the allocation, once, with the
-            // layout of its units.
-            unsafe { dealloc(self.bytes().0.as_ptr(), layout(self.units())) };
+            // SAFETY: the last handle frees it, once, and is not dropped
+            // again.
+            unsafe { core::ptr::read(self).free() };
         }
+    }
+}
+
+impl Block {
+    /// Free the block, as its last handle, out of line, so that dropping a
+    /// handle stays small enough to inline; the handle, one pointer, is
+    /// passed in a register.
+    ///
+    /// # Safety
+    ///
+    /// This must be the last handle, counted out.
+    #[inline(never)]
+    pub(crate) unsafe fn free(self) {
+        let this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: the last handle frees the allocation, once, with the
+        // layout of its units.
+        unsafe { dealloc(this.bytes().0.as_ptr(), layout(this.units())) };
     }
 }
 

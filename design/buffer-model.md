@@ -135,7 +135,7 @@ One `OwnedBuffer` and one `SharedBuffer` represent every kind of storage, and re
 | Device | a driver's DMA buffers: device-visible, physically contiguous | its driver's free list or receive ring | scarce for receive, bounded for transmit |
 | Foreign | a vector, `Arc<[u8]>`, static bytes, any owner (shared only) | its owner's drop | abundant |
 
-- **Representation.** The kind is a small enum in the handle, not a header in the storage: a heap block keeps its 8-byte header after the bytes, since a 16-byte header cost 10% on copied kilobytes by pushing them past glibc's per-thread cache size ([buffers design](buffers.md#measurements)). Heap blocks match inline; pool, registered, provided and device storage share one variant holding a pointer to the provider's state, a slot index and a `&'static` table of `retain`, `release`, `capacity` and `class`, so a driver adds a kind without a change to base-buffer, as Linux's `ubuf_info` callback and DPDK's external buffer free callback do. The drop path is one match and, for the provider variant, one indirect call.
+- **Representation.** The kind is a small enum in the handle, not a header in the storage: a heap block keeps its 8-byte header after the bytes, since a 16-byte header cost 10% on copied kilobytes by pushing them past glibc's per-thread cache size ([buffers design](buffers.md#measurements)). Heap blocks and, since 2026-12-27, the pool's slots match inline; registered, provided and device storage share one variant holding a pointer to the slot's count, a pointer to the provider's state and a `&'static` table of `release`, `capacity`, `base`, `class` and `available`, so a driver adds a kind without a change to base-buffer, as Linux's `ubuf_info` callback and DPDK's external buffer free callback do. Since the [fan-out record](#fan-out-no-slower-than-main) of 2026-12-27, every counted kind holds a pointer to its count first and the handles count it inline, as `ubuf_info`'s count beside its callback and DPDK's `refcnt` beside its free callback are, so the table is called only to release the slot. The drop path is a short chain of tests of the tag and, for the provider variant's last holder, one indirect call.
 - **Soundness rules.** Storage does not move while any handle reaches it, so every kind is `IoBuf`. An owned window is disjoint from every other holder's, which makes it writable; a shared window is never written, and its storage is written again only after the last holder drops it, which the release's ordering publishes. A device buffer is handed back to its device only on the last drop, never while a handle can read it. A provided or device receive buffer that is kept pins ring capacity, so it is copied when kept beyond the call, by the scarcity rule.
 - **Coherence.** base-kernel runs on x86-64, whose DMA is cache-coherent; a provider on a platform that is not would synchronise at hand-over, inside its `release` and allocation, beneath the interface.
 
@@ -514,7 +514,7 @@ It was held for the size cost and the batching allocations, both expected to go 
 
 ## Decisions
 
-Each decided by the user on 2026-12-23, accepting the design as drafted with its recommendations, but for those decided on 2026-12-24 and 2026-12-25, which say so.
+Each decided by the user on 2026-12-23, accepting the design as drafted with its recommendations, but for those decided on 2026-12-24, 2026-12-25 and 2026-12-26, which say so.
 
 ### The model
 
@@ -550,7 +550,7 @@ Decided by the user on 2026-12-24. Step 2 avoids a dependency cycle by moving in
 
 ### The list's own methods cover every segment
 
-Decided by the user on 2026-12-24. `BufferList`'s `count`, `front` and `iter`, kept from `SharedBytesList`, cover every segment, the writer's own ranges included, and `front` and `iter` give each as `&[u8]` rather than as `&SharedBytes`.
+Decided by the user on 2026-12-24. `BufferList`'s `count`, `front` and `iter`, kept from `SharedBytesList`, cover every segment, the writer's own ranges included, and `front` and `iter` give each as `&[u8]` rather than as `&SharedBytes`. The names were revised on 2026-12-26: `count` and `iter` went, and `segments` and `front` stay ([below](#the-lists-segments-and-front)).
 
 ### Breaking changes that improve the design or performance
 
@@ -581,7 +581,7 @@ The layer then pushes a segment of its own before the window. Declared room make
 
 ### Storage kinds as an enum in the handle with a provider table
 
-Heap blocks match inline, keeping their 8-byte header after the bytes; pool, registered, provided and device storage share one variant holding the provider's state, a slot index and a `&'static` table of `retain`, `release`, `capacity` and `class`. Measured: `as_slice` and deref compile to the same instructions as 0.2.0's, the prototype's `SharedBytes` shrinks from 64 to 48 bytes, and clone and drop are faster.
+Heap blocks match inline, keeping their 8-byte header after the bytes; pool, registered, provided and device storage share one variant holding the provider's state, a slot index and a `&'static` table of `retain`, `release`, `capacity` and `class`. Measured: `as_slice` and deref compile to the same instructions as 0.2.0's, the prototype's `SharedBytes` shrinks from 64 to 48 bytes, and clone and drop are faster. Reversed for the pool's slots on 2026-12-27, which have a variant of their own, matched inline, so that sharing a slot is no slower than step 3's lease ([below](#sharing-a-pool-slot-no-slower-than-step-3s-lease)); the table stays for other providers. Revised again on 2026-12-27 by the [fan-out record](#fan-out-no-slower-than-main): the variant holds the slot's count, the provider's state and the table, the handles count every holder inline, and the table loses `retain` and `is_unique`, so it keeps `release`, `capacity`, `base`, `class` and `available`.
 
 ### The scarcity rule
 
@@ -612,10 +612,10 @@ Decided by the user on 2026-12-25, as proposed:
 | `SlotPool` | A pool of fixed-size slots, "slot" being the docs' word for one; `HeapBufferPool` stays base-scheduler's pool over it, and `BufferPool` the trait for any backend's. |
 | `Provider::slot_pool` | It names what it returns. |
 | `BufferPoolOptionsError` | It reports on `BufferPoolOptions`, as `TimeoutError` and `SpawnError` name their domain; it replaces `io::Error`, which `no_std` lacks, and converts into one with `std`. |
-| `BufferLease`, kept | The unique claim, paired with `SharedLease`; step 3 puts it behind `OwnedBuffer`, so `OwnedLease` would churn every backend for a type leaving view. |
+| `BufferLease`, kept | The unique claim, paired with `SharedLease`; step 3 puts it behind `OwnedBuffer`, so `OwnedLease` would churn every backend for a type leaving view. Removed on 2026-12-26, with `SharedLease` and `ReceiveBuffer`, when pools began handing out `OwnedBuffer` ([below](#pools-hand-out-ownedbuffer)). |
 | `SharedLease`, for `FrozenBuffer` | Decided with the model's names. |
 | `BufferPoolOptions`, kept | The portable options for any backend's pool, which `BufferPooling::buffer_pool` takes. |
-| `ReceiveBuffer`, with `freeze` and `Frozen`, kept | Step 3 replaces them with `OwnedBuffer::share`; renaming now would rename them twice. |
+| `ReceiveBuffer`, with `freeze` and `Frozen`, kept | Step 3 replaces them with `OwnedBuffer::share`; renaming now would rename them twice. Removed on 2026-12-26. |
 | `IoBuf`, `IoBufMut`, `IoBufSequence`, `IoBufSequenceMut`, `BufferSlice`, kept | The model keeps them as the owned-I/O contract and its generic owned range. |
 
 ### No abort in the pool or its blocks
@@ -624,7 +624,7 @@ Decided by the user on 2026-12-25. Nothing in base-buffer or base-scheduler call
 
 ### Not taken: `try_clone`
 
-Decided by the user on 2026-12-25. A fallible clone for the two counts was not added: no legitimate caller can reach either limit, which takes about 2.1 billion live holders of one block, `i32::MAX`, or `isize::MAX` of one slot, or a leak; it would add surface to every type that clones; and adding it later is not breaking.
+Decided by the user on 2026-12-25. A fallible clone for the two counts was not added: no legitimate caller can reach either limit, which takes about 2.1 billion live holders of one block, `i32::MAX`, or `isize::MAX` of one slot, or a leak; it would add surface to every type that clones; and adding it later is not breaking. Since the [fan-out record](#fan-out-no-slower-than-main), the limit is 2³¹ for every counted kind, slots included.
 
 ### The waiters' count needs only a debug assertion
 
@@ -668,6 +668,181 @@ Segments are `IoBuf` and must keep their bytes where they are when the handle mo
 
 Each extra slice through base-http1's writer costs about 50 instructions, counted locally, which may account for two segments' residual there with chunked framing; the cause was not isolated. HTTP/1 chunks, HTTP/2 frames and TLS records add slices under the model, so the writer's vectored path, `batch_slices`, `send_vectored` and `IoSlice::advance_slices`, is profiled against an agreed target before the model's framing lands.
 
+### Pools hand out `OwnedBuffer`
+
+Decided by the user on 2026-12-26: "That seems reasonable to me." `SlotPool::try_acquire` and `acquire`, and base-scheduler's pools, return an `OwnedBuffer` whose window is the whole slot, built directly at acquire rather than converted from a lease. `BufferLease`, `SharedLease` and `ReceiveBuffer` were to become internal; once pools return `OwnedBuffer` nothing in the crate uses them, so they are removed. A lease's `split_to`, `is_unique` and `reclaim` are `OwnedBuffer`'s `split_to`, `SharedBuffer::try_unique` and the stream buffer's own reclaiming. This reverses the 2026-12-25 [names](#names-of-the-moved-types) that kept `BufferLease` and `ReceiveBuffer`. The interface then has one owned buffer and one shared buffer, at a cost against the lease it replaces. Counted locally with `perf stat`, in instructions per iteration of a release build, step 3 against this change:
+
+- Acquiring a slot, writing it and dropping it: 118 for step 3's lease, 200 for step 3's lease converted into an `OwnedBuffer` as its callers did, and 155 here.
+- Acquiring, freezing, cloning and dropping both handles: 179 for step 3's `SharedLease`, 328 through its `OwnedBuffer`, and 263 here.
+- The handle: 40 bytes as a lease, 64 as an `OwnedBuffer`.
+
+A free slot's reader count stays 1, the count of the holder an acquire makes, so neither acquiring a slot nor returning it from its one holder writes the count; that saved 6 of these instructions.
+
+Decided by the user on 2026-12-26, for base-scheduler: "(a) seems reasonable to me". Pools, stream readers and packet payloads use `OwnedBuffer` directly, and their associated buffer types go. The capability traits say `Buffer = OwnedBuffer` or lose the constraint, io_uring's provided buffer becomes an `OwnedBuffer`, and fake schedulers drop `type Buffer`.
+
+The counts above are those of 2026-12-26; the next decision brought them down.
+
+### Sharing a pool slot no slower than step 3's lease
+
+Decided by the user on 2026-12-27: "the simplification is held until sharing a pool slot is no slower than step 3's lease path." The targets, counted locally with the same probe against step 3:
+
+- A slot shared from an `OwnedBuffer` into a `SharedBuffer`, cloned, and both dropped, at most step 3's `SharedLease` frozen, cloned and both dropped: 179.
+- A heap block's clone at most step 3's, and a heap block shared, cloned and both dropped no worse than step 3's.
+- The owned reads of base-scheduler's `HeapBufferPool`, direct and through the pool trait, and acquiring and dropping a slot, re-checked against step 3's lease and reported.
+
+Internal representations were allowed, as long as the interface stays as decided, with one owned and one shared type. Every target is met. Counted as above, step 3 and the change before this decision against it now:
+
+| Path, instructions per iteration | Step 3 | Before | Now |
+| --- | --- | --- | --- |
+| A slot shared, cloned and both dropped | 179 | 263 | 177 |
+| A heap block's clone | 34 | 34 | 31 |
+| A heap block's clone dropped | 64 | 64 | 63 |
+| A heap block shared, cloned and both dropped | 279 | 279 | 272 |
+| A static buffer's clone dropped | 54 | 54 | 42 |
+| A slot acquired, written and dropped | 118 | 155 | 124 |
+| `HeapBufferPool::try_acquire`, read and dropped | 126 | 155 | 123 |
+| The same through the pool trait | 154 | 172 | 149 |
+| The same, shared, cloned and both dropped | 183 | 246 | 166 |
+
+What it took:
+
+- **A pool's slot has a variant of its own.** `Owner::Pool` holds the slab, a pointer to the slot's reader count and the slot's index, three words as the table's variant, so the handles keep their sizes. Cloning and dropping reach the count from the tag alone, with no table call, no comparison of the table and no bounds check. The slot's other operations are direct calls too. This reverses, for the pool's slots, 2026-12-23's [storage kinds](#storage-kinds-as-an-enum-in-the-handle-with-a-provider-table), under which pool, registered, provided and device storage shared one variant behind the table. The table and its variant stay for other providers, none of which exists yet. A stream buffer's storage is only ever a heap block, a vector it adopted, a vector a provider gave, a pool's slot, or none, never another provider's slot, so its matches leave the table's variant out.
+- **Both handles drop their own owner.** `OwnedBuffer` and `SharedBuffer` hold the owner in a `ManuallyDrop`. Their drops return a pool's slot inline, do nothing for static bytes, and drop every other owner out of line, by value, so the handle's fields are read in place rather than first copied to the stack. Before, every drop went through the owner's drop glue, out of line, with the 48-byte handle copied first.
+- **The clone tests for a pool's slot first, then a heap block**, each inline. Static bytes, vectors and foreign owners follow through the match. Another provider's slot is cloned out of line, so the paths before it save no registers for its table call. `Pool` is the owner's first variant after `Static`, because the compiler orders the tests by tag.
+- **The lone holder writes nothing to the count.** The holder that sees the count at 1 returns the slot with no read-modify-write and no store, so returning slots does not write the cache line of counts it shares with neighbouring slots. One that decrements it to 0 after all, by a race with another holder's drop, stores 1 back before it returns the slot. That branch is a function of its own, inlined, which a unit test reaches without a race, so the coverage does not depend on one in the cross-thread tests. Folding the store into the lone holder's branch instead counted 2 instructions more and wrote the line on every return.
+
+What is left, and why:
+
+- **Cloning and dropping a pool's slot alone:** 34 against the lease's 32 to clone, and 54 against 47 to clone and drop. The clone saves one register for another provider's slot, whose out-of-line clone returns through the caller's return slot. The drop tests for static bytes and reads the count before its decrement, so that a holder alone returns its slot without an atomic read-modify-write, which a lease never needed. Acquiring a slot, sharing it and dropping it costs 136 against the lease's 145, which pays for both.
+- **Acquiring, writing and dropping a slot:** 124 against the lease's 118, since an `OwnedBuffer` of a slot may have been split, or shared and the share dropped. Its drop tests for static bytes and reads the reader count, where a lease's knew itself alone.
+
+Revised the same day by the [fan-out record](#fan-out-no-slower-than-main): the pool's variant holds the reader count first, every counted kind is cloned and dropped by the same inline count, out-of-line drops take the owner's words in registers rather than the owner by value, and the kinds are tested by the tag's bits rather than in order.
+
+### Fan-out no slower than main
+
+Set by the user on 2026-12-27, before the releases: the fan-out of a shared payload of 16 KiB or more, `shared`, `adopted` and `assembled`, to 16 or 256 recipients, at most main's 285 instructions a recipient, and `shared` of 2,049 bytes or more to one recipient at most main's 346; the targets of [sharing a pool slot](#sharing-a-pool-slot-no-slower-than-step-3s-lease) held, and no rise elsewhere in the [counts table](buffers.md#measurements). As before, a simpler interface must not cost performance, so the implementation changes, not the interface: one owned and one shared type.
+
+Every target is met. Counted locally with `perf stat -e instructions:u`, in base-http's WebSocket fan-out benchmark built against each, instructions a recipient:
+
+| Fan-out | Main | Before | Now |
+| --- | --- | --- | --- |
+| `shared`, 16 KiB to 16 | 285 | 326 | 281 |
+| `adopted` and `assembled`, 16 KiB to 16 | 285 | 326 | 281 |
+| `shared`, `adopted` and `assembled`, 16 KiB to 256 | 281 | 322 | 277 |
+| `shared`, 2,049 bytes to 1 | 346 | 390 | 341 |
+| `built`, 16 KiB to 16 | 290 | 315 | 281 |
+| `shared`, 16 bytes to 1 | 304 | 309 | 301 |
+| `shared`, 1 KiB to 1 | 368 | 373 | 365 |
+
+And the targets of sharing a pool slot, with the same probes as there:
+
+| Path, instructions per iteration | Target | Before | Now |
+| --- | --- | --- | --- |
+| A slot shared, cloned and both dropped | 177 | 177 | 172 |
+| A heap block's clone | 31 | 31 | 29 |
+| A heap block's clone dropped | 63 | 63 | 51 |
+| A heap block shared, cloned and both dropped | 272 | 272 | 260 |
+| A static buffer's clone dropped | 42 | 42 | 38 |
+| `HeapBufferPool::try_acquire`, read and dropped | 123 | 123 | 123 |
+| The same through the pool trait | 149 | 149 | 148 |
+| The same, shared, cloned and both dropped | 166 | 166 | 165 |
+
+A vector's clone dropped went from 70 to 51, and a 16 KiB vector or block given to a list and sent from 221 and 215 to 208. No row of the counts table rose.
+
+What it took:
+
+- **Every counted kind holds a pointer to its count first.** A heap block, a vector given as data or adopted, another provider's slot and a pool's slot each hold, as their first word after the tag, a pointer to a 32-bit count, so cloning and dropping count any of them with the same load and the same atomic, inline, whatever the kind. The pool's slot holds its reader count first, then the slab and the index. Counts are limited to 2³¹, one limit for every kind, so that the test is of the sign of the count before the increment.
+- **A vector is counted as a block is.** A vector given as data or adopted is held in an allocation of its own, its count first, rather than behind an `Arc<Vec<u8>>`, so cloning and dropping it are a block's. This reverses the vector owners behind an `Arc`. `From<Arc<Vec<u8>>>` keeps the caller's `Arc` without a copy, as an owner of its own, counted by the `Arc`.
+- **Another provider's slot is counted by the handles,** in a count the provider keeps for each slot and sets to 1 as it hands it out, as Linux's `ubuf_info` and DPDK's external buffers are. The table loses `retain` and `is_unique`; its other functions take the provider's state and the slot's count, which tells the slot; `release` is called once, by the last holder, with the count at 1 or 0, since a holder the count shows alone writes nothing; the provider sets it to 1 again as it hands the slot out. This reverses 2026-12-23's table of `retain` and `release`.
+- **Kinds are told apart by the tag's bits.** The tag is a whole word with chosen values: static bytes are 0 and every counted kind's is odd, so static bytes are one test of the tag against zero and the counted kinds one test of a bit. Tags in ranges let the compiler merge every test into one switch, ordered as it chose, which cost one path or another 1 to 3 instructions in every order tried.
+- **A clone is inline, with no call.** It counts a counted kind, an `Arc`'s owner by an inline clone it forgets, and nothing for static bytes, then copies the owner's words. Any call on the path, or a copy returned through the caller's return slot, put the clone on the stack in the fan-out, 10 to 15 instructions more.
+- **A drop's last holder calls out of line with the owner's words in registers.** The shared handle tests for static bytes, which lists' headers often are, then a pool's slot; the owned buffer tests for a pool's slot first; both then test the counted kinds, and drop the rest. A slot is returned inline. A block, a vector or another provider's slot is freed out of line, and the owners behind an `Arc` are dropped out of line too, in a cold function. Both take the owner as its four words in registers, so the handle stays in registers: passing the owner by value kept a buffer returned from `try_acquire` on the stack, 14 instructions more through the pool trait, and passing it by reference cost the list paths up to 12.
+- **Drops the compiler did not inline are inline.** The list's first segment and a restored loan are dropped by inline functions where the drop glue had become a call.
+
+The lone holder still writes nothing to the count, as [before](#sharing-a-pool-slot-no-slower-than-step-3s-lease).
+
+### A framed segment goes into a list directly
+
+Decided by the user on 2026-12-26: "W1 is okay". `From<OwnedBuffer> for SharedBuffer` is added, and `BufferList::push` and `give` take anything that converts into a `SharedBuffer`, so a segment framed in place is pushed without a `share()`. Keeping owned entries in the list, or adopting a framed segment as the own storage, is decided later on evidence: the first if TLS in place lands, the second if WebSocket sessions mostly send one framed unit per write.
+
+### HTTP/2 headers held in the list's own data
+
+Decided by the user on 2026-12-26: "Yes, sure". A frame header whose length is known only after its payload is written is held as 9 bytes of the output list's own data and filled in once the length is known, as the `h2` crate does. `BufferList` gains `hold(size) -> Held` and `held_mut(Held) -> &mut [u8]`. `Held` is `Copy`, a position counted from the list's first own byte and a size, so the list counts the own bytes it removes from its front, and `held_mut` panics when the held bytes are no longer its own data. A header held for a payload that never came is removed with `BufferList::truncate`, so there is no `release`. Headroom is used only where a payload's segment already has room. Counted as above, a frame of a 4 KiB shared payload held, given and filled took 333 instructions, and of a copied 100-byte payload 293, against 451 and 604 for base-http-h2's stand-in, which staged the payload in a second list.
+
+Superseded on 2026-12-27 by [writing each frame's header first](#no-held-headers-http2-writes-each-frames-header-first): `hold`, `held_mut` and `Held` are removed. The `h2` crate in fact writes each header once it knows the frame's size, as the evaluation found.
+
+### No held headers: HTTP/2 writes each frame's header first
+
+Decided by the user on 2026-12-27, on an evaluation of HTTP/2's DATA write path, when asked whether to remove held headers: "If you think so, I'm fine with it." `BufferList::hold`, `held_mut` and `Held` are removed before 0.5.0. They were never released; 0.4.1 does not have them. HTTP/2 is to write each DATA frame's header once the frame's size is known, then its payload, and never hold a header. Its one caller, base-http-h2's connection at `6df9f5a7`, holds each frame's header in its output list (`crates/http2/src/output.rs`), so it no longer builds against base-buffer until it is ported. The port needs no new interface: it can write the header for the smaller of the staged data and the frame's limit, then move the staged data with its private `move_front`. This supersedes the [held headers](#http2-headers-held-in-the-lists-own-data) of 2026-12-26, the simplification's third decision, and with them the list's count of the own bytes removed from its front, which placed held bytes.
+
+Why:
+
+- **Implementations that send payloads without copying them know a frame's size before its header.** Envoy, through oghttp2's `OnReadyToSendDataForStream`, which returns a length and whether the stream ends, then `SendDataFrame` with the header and that length; nghttp2's copy-free path, `NGHTTP2_DATA_FLAG_NO_COPY`, whose read callback returns a length before `send_data_callback` is given the header; and the `h2` crate, which writes the header into its write buffer once it has split the payload at the frame's limit, and chains the payload after it. None of them fills a header in afterwards.
+- **Held headers suit implementations that copy every payload into one flat buffer.** nghttp2's default path reads the payload into one frame buffer for the session and packs the header into 10 bytes of headroom in front of it; h2o reserves 9 bytes in its shared write buffer and fills them after the payload; Go's `x/net` fills a placeholder in its framer's buffer. Each copies the payload at least once.
+- **Base's list already has both kinds' strengths.** Headers are own data next to the previous frame's bytes, shared payloads are iovecs of their own, and many frames go in one `writev`, with no allocation a frame, where Envoy allocates at least one, for the header, and no `writev` a frame, where `h2` makes one for each large frame, since it chains only one DATA frame a flush. Knowing the size first was the missing piece.
+- **Nothing else holds bytes.** No other Base crate calls `hold`: HTTP/1 does not, and neither does WebSocket.
+- **Reading in place after a held header was slower for bodies that lend.** With held bytes kept writable after a lending read, as the `simplify-held` branch made them, a whole frame of a body that gives a chunk and then lends cost 1,351 instructions read in place, and allocated once a frame, against 1,038 staged in the stream's own list and moved after a header written first.
+
+The evaluation, at `/tmp/opencode/h2-data/report.md`, counted whole frames through base-http-h2's `Connection` with `perf stat -e instructions:u`, writing every 16 frames as the driver does, instructions a frame:
+
+| Body | Size | Today, staged, header held | Size first, read in place | Staged, moved after the header | Size first, one stream lookup |
+| --- | --- | --- | --- | --- | --- |
+| Appending | 256 B | 863 | 701 | 822 | 382 |
+| Appending | 4 KiB and 16 KiB | 971 | 818 | 863 | 500 |
+| Giving, then lending | 256 B | 919 | 749 | 880 | 429 |
+| Giving, then lending | 4 KiB and 16 KiB | 1,123 | 1,272, or 1,162 with a settle that shares in place | 1,038 | 953, or 843 with a settle that shares in place |
+| Reading into the own room | 4 KiB | 1,918, an allocation | 896 | 1,828, an allocation | 575 |
+| Reading into the own room | 16 KiB | 2,895, 0.94 allocations | 1,472 | 2,799, 0.94 allocations | 1,151 |
+
+A body that lends is staged and moved; read in place, it costs 1,272 and an allocation a frame, or 1,162 and none with a settle that shares in place, which is not adopted here. Looking the stream up once a frame rather than four times saves about 320 instructions, more than any buffer option. End to end against h2load, the server pinned to one core on aiko, medians of three runs, 13-byte responses went from 794,000 requests a second and 15,727 instructions a request to 821,000 and 15,136 with both paths and one lookup, and 64 KiB responses from 120,300 and 27,785 to 121,600 and 26,098. hyper 1.12 with `h2` 0.4.21 served 538,000 and 98,600 requests a second, for 13 bytes and 64 KiB; nghttpd 1.71 1,441,000 and 163,100, a gap its profiles place in the driver's machinery rather than in DATA framing.
+
+The write path itself, a body that says what it has ready, a connection that writes the header and then reads exactly that, and `BufferList::append_from` to move staged data after a header, are base-http's and base-buffer's interface changes, each to be decided on its own.
+
+Counted with this crate's probes against `simplify`'s `9bea0cd`, no row of the [counts table](buffers.md#measurements) rose. An HTTP/2 frame with its header written first, then the payload given, and sent, costs 262 instructions for 4 KiB and 226 for 100 bytes, against 317 and 276 held and filled; written first on `9bea0cd`, it costs 264 and 227, so writing first saves 53 and 49, and the counter's removal 2 and 1. Without the counter the list is 248 bytes, and every path that removes own data from its front stores one word fewer: a header and a shared payload pushed and sent cost 256 instructions against 258, a small piece given 193 against 194, own data alone 165 against 166, a header and a shared payload pushed and cleared out of line 122 against 126, and a 16 KiB vector or block given and sent 204 against 208. In base-http's WebSocket fan-out, at its `ea47a0ae` with base-scheduler's `0d257d3`, built against each, instructions a recipient; at base-http's `813001a7`, before they were rebased, the counts are the same:
+
+| Fan-out | `9bea0cd` | Now |
+| --- | --- | --- |
+| `shared`, 16 KiB to 16 | 281.06 | 276.94 |
+| `adopted` and `assembled`, 16 KiB to 16 | 280.69 | 276.56 |
+| `shared`, `adopted` and `assembled`, 16 KiB to 256 | 277.3 | 273.3 |
+| `shared`, 2,049 bytes to 1 | 341 | 335 |
+| `built`, 16 KiB to 16 | 280.69 | 276.56 |
+| `shared`, 16 bytes to 1 | 301 | 295 |
+| `shared`, 1 KiB to 1 | 365 | 359 |
+
+The targets of [sharing a pool slot](#sharing-a-pool-slot-no-slower-than-step-3s-lease) and of the [fan-out](#fan-out-no-slower-than-main) still hold: the counts table's rows for the pool and the handles are unchanged, and the fan-out fell. base-scheduler's `HeapBufferPool` rows were not counted again, since nothing they run changed.
+
+The branch `simplify-held`, which kept held bytes writable after `own_mut` moved them, at its `d5caa6d`, is not shipped, and stays as it is. Its settle, which takes the own data it moves as one piece and walks only the queue's back, is a candidate for a later change of its own, internal and not breaking: `own_mut` on a list keeping messages queued cost 843 instructions a message at 256 queued, against 5,377, and 843 against 19,201 at 1,024. WebSocket writers that keep messages queued gain from it whether or not held bytes exist.
+
+### Loans: `lend(limit)`, `restore`, `lend_to` and `restore_from`
+
+Decided by the user on 2026-12-26: "Sure". `lend(limit)` replaces `lend_up_to` and the `lend` without a limit. `restore`, `lend_to` and `restore_from` stay, and `take_loan` and `From<OwnedBuffer> for StreamBuffer` are removed. The WebSocket session already lends with `lend_to`, `restore_from` and `clear` alone, 3,110 fallback runs in its suite, all restored in place. This partly reverses 2026-12-18's "minimal pair" in the [buffers design](buffers.md#a-buffer-over-a-loan), `From<StreamBufferLoan> for StreamBuffer` and `take_loan`; the conversion may return if tunnels need a stream buffer over an arbitrary `OwnedBuffer`.
+
+### `share(bytes)`
+
+Decided by the user on 2026-12-26: "Okay". `StreamBuffer::share` takes the bytes alone and drops `before`, since no WebSocket session path needs `before` above 0.
+
+### The list's segments and front
+
+Decided by the user on 2026-12-26, revised the same day after checking Rust's precedent: "Yes". `segments()` stays, as `str::chars` and `bytes` do, since `len()` counts bytes, and so does `front() -> Option<&[u8]>`, as `VecDeque::front`. `iter()`, `data()` and `count()` are removed: `segments().len()` is exact. `data_mut()` becomes `make_contiguous()`, as `VecDeque::make_contiguous`, because `BufferList::data` meant the front segment while `data_mut`, `StreamBuffer::data` and `OwnedBuffer::data` mean all the data. `IntoIterator for &BufferList` stays. This reverses the 2026-12-24 [names](#the-lists-own-methods-cover-every-segment), and base-http's calls of `data()` and `data_mut()` change.
+
+### `advance` and `truncate`
+
+Decided by the user on 2026-12-26: "Sure". `advance(n)` and `truncate(length)` on `StreamBuffer`, `OwnedBuffer`, `SharedBuffer` and `BufferList`. `consume` and `trim` are removed, since the standard library's `trim` means whitespace; `prepend` and `append` stay. Approved by the user the same day: `truncate` does nothing when `length` is not shorter than the data, as `Vec::truncate` does, on all four types, so `OwnedBuffer::truncate` no longer panics there.
+
+### Storage classes and the lower layer internal
+
+Decided by the user on 2026-12-26: "Yes, that's fine, or feel free to fold them in, if they can improve performance." `Class`, `OwnedBuffer::class`, `SharedBuffer::class`, `SharedBuffer::as_mut_slice` and `Layer::below` are internal or removed, and `SharedBuffer::try_unique` covers `as_mut_slice`. `BufferPoolOptions::validate` stays public, matching base-http's and base-pool's options types. `Class` returns, without a breaking change, when step 4 lets providers declare a class.
+
+### Names: `payload_size_limit`, `with_room`, `buffer_count` and `reservation`
+
+Decided by the user on 2026-12-26:
+
+- "Okay, payload_size_limit": `Reserve::unit` and `Layer::new`'s `unit` become `payload_size_limit`. Also considered: `payload` and `payload_limit`.
+- "sure": `OwnedBuffer::with_room(headroom, tailroom)`, with `with_capacity` unchanged.
+- "Yes, buffer_count seems acceptable to me": `SlotPool::capacity()` and base-scheduler's `BufferPool::capacity()` become `buffer_count()`. `SlotPool` and `BufferPool` keep their names, and `BufferPoolOptions { buffer_count, buffer_size, alignment }` stays, as every pool's shared configuration.
+- "a makes sense to me": `Provider::reserve()` becomes `reservation()`, returning `Reserve` renamed `Reservation { headroom, tailroom, payload_size_limit }`, as `metadata()` returns `Metadata`, with `NONE` and `above` moving with it. `StreamBuffer::reserve(room)` keeps `Vec`'s meaning. The documentation's first line says a reservation describes room and holds no claim.
+
 ### Step 3's targets
 
 Decided by the user on 2026-12-26, before the step's implementation except where an entry says otherwise, on a draft of its targets read from base-buffer 0.4.0 (`5aa292d`), base-scheduler 0.8 and base-http 0.6 (`81d270d6`). The draft's target 8 predates the [waker fix](#wakers-run-outside-the-waiters-list), merged as `0dc618f` the same day, and is corrected here for it. Where the user agreed a target of the draft, its thresholds are the draft's, restated here.
@@ -697,6 +872,18 @@ Decided by the user on 2026-12-26, before the step's implementation except where
   9. 100% region coverage in base-buffer and in base-scheduler's and base-http's changed crates, with and without features; Miri under both models, with seeds 1 to 3; Clippy and rustdoc with warnings denied; base-http's WebSocket fuzz targets.
 
 Breaking changes are allowed, as [decided](#breaking-changes-that-improve-the-design-or-performance) on 2026-12-24, and are curated for base-buffer 0.5, base-scheduler 0.9 and base-http 0.7.
+
+### Step 3's rounds on hana
+
+Step 3 was measured on hana in three rounds, under the [targets](#step-3s-targets), main being base-http `1468c724` on base-buffer 0.4.1 and base-scheduler 0.8.1, in the default and aligned builds, alternating, with falcon and jellyfin stopped. Every case of each round is in [`results/step3-rounds-20261227`](results/step3-rounds-20261227/readme.md).
+
+- **Round 1,** 2026-12-26 22:47 to 2026-12-27 05:37, step 3 (base-buffer `5e4826b`, base-scheduler `8672c76`, base-http `230dbb61`), not what would be released. hello was within noise in every variant and placement, in both build kinds, and the proxy's ranges overlapped main's in all 40 comparisons. The client had 4 of 80 paths apart and worse, −1.8% to +5.6%, each with fewer instructions and not in the other build kind. Instructions a request: the client and the proxy fewer but for one noisy proxy case at concurrency 32; hello +5 to +13 on the Base backends and +44 to +46 on `base-tokio`. The `adopted` bound widened in all four cases, +20 to +28 cycles a send and +23 instructions, the fan-out's drop cost that the [fan-out record](#fan-out-no-slower-than-main) removed. Counted locally, hello's rises are how the code is split into codegen units: with one codegen unit, no case of the gate set is above main's spread.
+- **Round 2,** 2026-12-27 05:40 to 10:36, the simplification (base-buffer `9bea0cd`, base-scheduler `0d257d3`, base-http `ea47a0ae`): a miss. hello was within noise in 18 of 18 comparisons and the proxy in 40 of 40, and the `adopted` bound was not widened: 19 of 20 rounds took fewer cycles a send than main, with 4 fewer instructions in all four cases. The client had one path apart and worse, aligned, TCP, 32 connections, `base-open`, CPU a response +2.1% (8.68 to 8.86 µs), counting 543 fewer instructions; it had missed in round 1's aligned build too, by +5.6%. Instructions a request were above main's spread in hello, in the default build +16.2 on `base-native`, +15.0 and +15.4 spawned, +0.9 on `base-tokio`, and +19.1 and +19.0 on the hyper controls, and in the aligned build +15 to +19 on the `base-native` family and +1.0 on the controls; and in the aligned proxy's heap 1 MiB response at concurrency 1, +27,761, bimodal: 218,159, 255,144 and 255,343, where 10 local repeats are all about 9,000 under main.
+- **The method from round 3.** Decided by the user on 2026-12-27, on round 2's miss: "Let's try (a)". Instruction counts a request use builds with `codegen-units = 1`, for main and the candidate alike; timings stay on the normal release builds. Step 3 releases only if every instruction case is at or below main's spread and the re-timed client path, `base-open`, aligned, TCP, 32 connections, overlaps main. Why: the hyper controls, which run none of Base's per-request code, rose by 19 in round 2's default build, so the default build's counts shift with how the whole binary is split into units, not with the work done a request. With one codegen unit the shift goes: counted locally, round 2 is fewer than main on every hello backend, and no case of the gate set is above main's spread.
+- **Round 3,** 2026-12-27 10:48 to 12:22, base-buffer `f5e1946`, which removes `hold`, with round 2's base-scheduler and base-http. The client path overlaps main in all four ranges and is equal or better in every median: default +9.6% responses a second and −6.3% CPU a response, aligned +0.4% and −0.9%. Instructions with one codegen unit: 48 of 48 cases at or below main's spread in the default build, and 47 of 48 in the aligned build. The miss is the client's `hello/32/base-connection/False/False`, aligned: 8,874.0 against main's highest, 8,852.9, 21.1 above it and +89.5 (+1.0%) against main's median. Both builds land at two levels, about 8,400 to 8,530 or 8,780 to 8,930, main with 8,512.1 and 8,521.7, then 8,784.5, 8,790.5 and 8,852.9, the candidate with 8,408.6, then 8,787.9, 8,874.0, 8,876.4 and 8,926.9. In the same round's default build with one codegen unit the case is 38.2 under main. In the earlier rounds, counted on hana in the normal builds, it was under main in round 1's default build (−160.9) and in round 2's default and aligned builds (−187.6 and −22.3), and above main's median but within its spread in round 1's aligned build (+100.6).
+- **Round 3's miss accepted.** Decided by the user on 2026-12-27: "Let go for (b)", accepting the miss as noise between two levels, which both builds show, and releasing.
+
+**Fan-out's small sends are heap placement, not code.** Round 1 put step 3's small fan-out slowdowns down to the drop cost, and round 2 recorded them as undiagnosed and "not heap placement". Both are corrected. Diagnosed locally on 2026-12-27, Zen 5, `copy/125/1`: main 10.9 ns a send, round 2's build 15.0, with the same instructions (293 and 292) and the same stores, and with IPC 5.2 against 3.7 and store-queue stall cycles 1.0 against 31.8 a send. A frame written across a 4 KiB page boundary splits the copy's stores across pages. Allocating a set number of bytes before the connections moves the buffer's data. At the 15 page offsets where a frame doesn't cross a page, round 2's build takes 10.8–10.9 ns, as main does. At 0xfc0, where it does, main takes 18.8 ns and round 2's build 18.5. The bisection's first slow commit, `945ed39`, changes the sizes allocated before that buffer and moves its data 0x110 bytes later, onto the page end. Round 1's placement study used `FANOUT_SHIFT`, which, as measured under a debugger, leaves the connection buffer's data at the same page offset for every shift from 16 to 3600 bytes, so its eight placements were one placement for this cost. `copy/16384/1` is placement-bound the same way: main 65 or 95 ns and step 3 65 to 122 ns, by offset. Page-aligned blocks, with or without a rotating 64-byte offset, bring the small sends to main's time and cost copy/65536/16 32–46%, so no allocation change is made. hana's 2–13% at 256 recipients doesn't reproduce on the Zen 5 host and is to be checked on hana with the same sweep after the releases ([the diagnosis](results/step3-rounds-20261227/fanout-placement/readme.md)).
 
 ## Scope
 

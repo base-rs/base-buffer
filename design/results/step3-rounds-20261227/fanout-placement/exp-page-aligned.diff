@@ -1,0 +1,79 @@
+diff --git a/src/block.rs b/src/block.rs
+index ed99922..864e672 100644
+--- a/src/block.rs
++++ b/src/block.rs
+@@ -9,7 +9,7 @@
+ //! ranges it shared never aliases a reader.
+ 
+ use alloc::{
+-    alloc::{Layout, dealloc, realloc},
++    alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error, realloc},
+     boxed::Box,
+ };
+ use core::{
+@@ -76,6 +76,9 @@ pub(crate) const HEADER: usize = size_of::<Header>();
+ // ones before it are the bytes.
+ const UNIT: usize = HEADER;
+ 
++// EXPERIMENT: the alignment of blocks of at least this many bytes.
++const PAGE: usize = 4096;
++
+ // The units holding a header and at least `capacity` bytes, if their bytes'
+ // units fit in the header and the whole in an allocation.
+ #[inline]
+@@ -93,7 +96,9 @@ fn units_for(capacity: usize) -> Option<usize> {
+ unsafe fn layout(units: usize) -> Layout {
+     // SAFETY: the size is at most `isize::MAX`, and the header's alignment a
+     // power of two.
+-    unsafe { Layout::from_size_align_unchecked(units * UNIT, align_of::<Header>()) }
++    // EXPERIMENT: blocks of a page or more start on a page.
++    let align = if units * UNIT >= PAGE { PAGE } else { align_of::<Header>() };
++    unsafe { Layout::from_size_align_unchecked(units * UNIT, align) }
+ }
+ 
+ /// Resizing a block failed, leaving it as it was: the size asked for cannot
+@@ -138,10 +143,9 @@ impl Block {
+         let units = units_for(capacity).expect("block size overflow");
+         // A boxed slice of `units` units has the layout of exactly that many,
+         // which the block frees and reallocates it with.
+-        let start = NonNull::from(Box::leak(Box::<[MaybeUninit<Header>]>::new_uninit_slice(
+-            units,
+-        )))
+-        .cast::<u8>();
++        // EXPERIMENT: allocated with the block's layout, page-aligned when large.
++        let layout = unsafe { layout(units) };
++        let start = NonNull::new(unsafe { alloc(layout) }).unwrap_or_else(|| handle_alloc_error(layout));
+         // SAFETY: the allocation is new, of `units` units.
+         Self {
+             header: unsafe { Self::header_in(start, units) },
+@@ -161,8 +165,8 @@ impl Block {
+         // Zeroed words of a unit each have the layout of exactly `units`
+         // units, as `allocate`'s boxed slice does, and are allocated zeroed
+         // rather than written.
+-        let start =
+-            NonNull::from(Box::leak(alloc::vec![0u64; units].into_boxed_slice())).cast::<u8>();
++        let layout = unsafe { layout(units) };
++        let start = NonNull::new(unsafe { alloc_zeroed(layout) }).unwrap_or_else(|| handle_alloc_error(layout));
+         // SAFETY: the allocation is new, of `units` units.
+         Self {
+             header: unsafe { Self::header_in(start, units) },
+@@ -242,7 +246,18 @@ impl Block {
+         // the layout of its units, and the new size, of units `units_for`
+         // bounds, is not zero. A failed reallocation leaves it as it was.
+         unsafe {
+-            let start = realloc(self.bytes().0.as_ptr(), layout(self.units()), wanted * UNIT);
++            let (old, new) = (layout(self.units()), layout(wanted));
++            let start = if old.align() == new.align() {
++                realloc(self.bytes().0.as_ptr(), old, wanted * UNIT)
++            } else {
++                // EXPERIMENT: across alignments, a new allocation and a copy.
++                let start = alloc(new);
++                if !start.is_null() {
++                    core::ptr::copy_nonoverlapping(self.bytes().0.as_ptr(), start, self.capacity().min(wanted * UNIT - UNIT));
++                    dealloc(self.bytes().0.as_ptr(), old);
++                }
++                start
++            };
+             let start = NonNull::new(start).ok_or(ResizeError)?;
+             self.header = Self::header_in(start, wanted);
+         }

@@ -65,8 +65,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked -p base-buffer --no-default-features --no-deps
 
-  # Stream buffers, shared bytes, loans, and the pool's leases and shared
-  # leases share heap blocks and pool slots through unsafe ownership code; Miri checks it under both aliasing models,
+  # Stream buffers, shared and owned buffers, loans and the pool's slots
+  # share heap blocks and pool slots through unsafe ownership code; Miri checks it under both aliasing models,
   # as two parallel jobs, on a pinned nightly so that a Miri change cannot fail
   # unrelated pull requests. The model check runs seeds 1 to 3; more run
   # locally.
@@ -95,7 +95,7 @@ jobs:
           cargo miri test --locked -p base-buffer
           for seed in 2 3; do
             MIRI_SEED=$seed cargo miri test --locked -p base-buffer --lib -- random_operations
-            MIRI_SEED=$seed cargo miri test --locked -p base-buffer --test buffer_lease -- random_splits
+            MIRI_SEED=$seed cargo miri test --locked -p base-buffer --test slot_pool -- random_splits
           done
           cargo miri test --locked -p base-buffer --no-default-features --lib -- slot_pool
 

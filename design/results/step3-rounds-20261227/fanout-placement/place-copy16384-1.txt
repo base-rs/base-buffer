@@ -1,0 +1,6 @@
+prealloc=0     main  0xe10  64.96  prealloc=0     r2  0xf40  122.51
+prealloc=128   main  0xec0  66.26  prealloc=128   r2  0xfd0  97.04
+prealloc=512   main  0x40   94.91  prealloc=512   r2  0x150  91.12
+prealloc=1024  main  0xe10  65.48  prealloc=1024  r2  0xf40  97.46
+prealloc=2048  main  0x640  65.65  prealloc=2048  r2  0x750  64.55
+prealloc=3072  main  0xa40  65.79  prealloc=3072  r2  0xb50  64.57

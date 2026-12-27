@@ -90,18 +90,16 @@ fn unshared_vectors_are_mutable_and_taken_back() {
     let address = vector.as_ptr();
     let mut shared = SharedBuffer::from(vector);
     shared.advance(1);
-    shared.as_mut_slice().unwrap()[0] = b'U';
+    let mut unique = shared.try_unique().unwrap();
+    unique.data_mut()[0] = b'U';
+    let shared = SharedBuffer::from(unique);
     assert_eq!(shared, b"Utable");
     let clone = shared.clone();
-    assert!(shared.as_mut_slice().is_none());
+    let shared = shared.try_unique().unwrap_err();
     drop(clone);
     let static_bytes = SharedBuffer::from_static(b"static");
     assert_eq!(static_bytes.clone(), static_bytes);
-    assert!(
-        SharedBuffer::from_static(b"static")
-            .as_mut_slice()
-            .is_none()
-    );
+    assert!(SharedBuffer::from_static(b"static").try_unique().is_err());
     // A whole vector nothing else shares is taken back without a copy.
     let whole = SharedBuffer::from(b"whole".to_vec());
     let address_whole = whole.as_ptr();
@@ -160,27 +158,27 @@ fn shared_buffers_hash_and_compare_as_their_bytes_either_way() {
     assert_eq!(b"abc".to_vec(), shared);
     assert_eq!(*b"abc", shared);
     assert_eq!(shared, *b"abc");
-    let mut foreign = SharedBuffer::from_owner(Arc::new(String::from("text")));
-    assert!(foreign.as_mut_slice().is_none());
-    let mut slice = SharedBuffer::from(Arc::<[u8]>::from(&b"slice"[..]));
-    assert!(slice.as_mut_slice().is_none());
+    let foreign = SharedBuffer::from_owner(Arc::new(String::from("text")));
+    assert!(foreign.try_unique().is_err());
+    let slice = SharedBuffer::from(Arc::<[u8]>::from(&b"slice"[..]));
     assert_eq!(slice.clone(), b"slice");
+    assert!(slice.try_unique().is_err());
 }
 
 #[test]
-fn pool_views_are_kept_without_a_copy_and_are_never_mutable() {
+fn pool_slots_are_shared_without_a_copy_and_writable_only_alone() {
     let pool = SlotPool::new(1, 16).unwrap();
-    let mut lease = pool.try_acquire().unwrap();
-    lease.as_mut().copy_from_slice(&[3; 16]);
-    let frozen = lease.freeze();
+    let mut buffer = pool.try_acquire().unwrap();
+    buffer.as_mut().copy_from_slice(&[3; 16]);
+    let frozen = SharedBuffer::from(buffer);
     let address = frozen.as_ref().as_ptr();
-    let mut whole = SharedBuffer::from(frozen.clone());
+    let whole = frozen.clone();
     assert_eq!(whole.as_ptr(), address);
-    assert!(whole.as_mut_slice().is_none());
-    let mut part = SharedBuffer::from(frozen.view(4..6));
+    let whole = whole.try_unique().unwrap_err();
+    let part = frozen.range(4..6);
     assert_eq!(part, [3, 3]);
     assert_eq!(part.as_ptr(), address.wrapping_add(4));
-    assert!(part.as_mut_slice().is_none());
+    let part = part.try_unique().unwrap_err();
     drop(frozen);
     let clone = part.clone();
     drop((whole, part));
@@ -194,13 +192,15 @@ fn pool_views_are_kept_without_a_copy_and_are_never_mutable() {
 fn a_piece_of_a_block_is_mutable_only_while_it_is_the_only_holder() {
     let mut buffer = base_buffer::StreamBuffer::new();
     buffer.extend(b"copied");
-    let mut piece = buffer.take_front(6);
-    piece.as_mut_slice().unwrap()[0] = b'C';
+    let piece = buffer.take_front(6);
+    let mut unique = piece.try_unique().unwrap();
+    unique.data_mut()[0] = b'C';
+    let piece = unique.share();
     assert_eq!(piece, b"Copied");
     let clone = piece.clone();
-    assert!(piece.as_mut_slice().is_none());
+    let piece = piece.try_unique().unwrap_err();
     drop(clone);
-    assert!(piece.as_mut_slice().is_some());
+    assert!(piece.try_unique().is_ok());
 }
 
 #[test]
@@ -209,5 +209,5 @@ fn the_buffers_are_unwind_safe() {
     both::<base_buffer::SharedBuffer>();
     both::<base_buffer::BufferList>();
     both::<base_buffer::StreamBuffer>();
-    both::<base_buffer::StreamBufferLoan>();
+    both::<base_buffer::OwnedBuffer>();
 }

@@ -64,7 +64,7 @@ fn a_loan_right_after_a_full_vector_is_copied() {
     let mut buffer = StreamBuffer::from(mine);
     let mut other = StreamBuffer::from(theirs);
     other.advance(1);
-    let loan = other.lend_up_to(64);
+    let loan = other.lend(64);
     buffer.restore(loan, 64);
     assert_eq!(buffer.len(), 80);
     assert!(buffer.capacity() >= 80);

@@ -1,30 +1,36 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{BufferLease, BufferPoolOptions, BufferPoolOptionsError};
+use crate::block::BytePointer;
+use crate::storage::Owner;
+use crate::{BufferPoolOptions, BufferPoolOptionsError, OwnedBuffer};
 use alloc::{boxed::Box, sync::Arc, vec};
 use core::{
     cell::UnsafeCell,
     future::poll_fn,
+    mem::ManuallyDrop,
     pin::pin,
     ptr::NonNull,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
     task::Poll,
 };
 use waiters::{Waiter, Waiters};
 
 mod waiters;
 
-/// A bounded, shareable collection of stable initialized slots in one contiguous slab. Construction reserves all payload storage; acquiring, splitting, sharing, slicing, and returning leases allocate no payload or reference-count wrappers.
+/// A bounded, shareable pool of fixed-size, initialized slots, which it hands out as [`OwnedBuffer`]s whose window is the whole slot. Construction reserves all the storage; acquiring a slot, sharing it, and returning it allocate nothing.
 ///
-/// Clones share the same slots. A pool may be shared across connections and file pipelines; exhaustion waits, with [`acquire`](Self::acquire), instead of growing the pool, and retained views count against capacity. base-scheduler's `HeapBufferPool` wraps it to wait with cancellation.
+/// Clones share the same slots. A pool may be shared across connections and file pipelines; exhaustion waits, with [`acquire`](Self::acquire), instead of growing the pool, and every buffer holding a slot, including a [`SharedBuffer`](crate::SharedBuffer) frozen from one or a piece shared from a stream buffer's slot, counts against it until the last is dropped, when the slot returns to the pool. Slots stay valid after the pool itself is dropped. base-scheduler's `HeapBufferPool` wraps it to wait with cancellation.
+///
+/// Drop buffers holding slots in task context, never in an interrupt handler, in every build: returning a slot may wake a waiting acquirer, which runs its waker, arbitrary executor code. A handler records what completed, such as the descriptors done, and a polled task drops the buffers, as Linux's NAPI does. A waker may return a slot of the same pool, or poll or drop a pending `acquire` of it, within `wake`. Without `std`, a task acquiring or returning a slot may spin briefly while another, preempted, changes the pool's waiters.
 #[derive(Clone)]
-///
-/// Leases and shared leases are returned in task context, never in an interrupt handler, in every build: returning a slot may wake a waiter, which runs its waker, arbitrary executor code. A handler records what completed, such as the descriptors done, and a polled task drops the leases, as Linux's NAPI does. Without `std`, the list of waiters is behind a spinlock and the waiters' transitions spin on `CHANGING`, so a holder preempted between tasks can make another spin while it registers, removes or notifies a waiter, over a few instructions; with `std`, the list is behind a `Mutex`. The pool wakes a waiter after releasing the list, and clones and drops wakers outside it, so a waker may return a slot of the same pool, or poll or drop a pending `acquire` of it, within `wake`.
 pub struct SlotPool(pub(crate) Arc<Pool>);
 
 pub(crate) struct Slot {
-    pub(crate) readers: AtomicUsize,
+    // The buffers holding the slot; 1 while it is free, as for the one
+    // holder an acquire makes, so that neither taking it nor returning it
+    // from its one holder writes the count.
+    pub(crate) readers: AtomicU32,
 }
 
 pub(crate) struct Pool {
@@ -49,13 +55,7 @@ pub(crate) const WIDTH: usize = usize::BITS as usize - 2;
 // time, as a lock would order them.
 const CHANGING: usize = 1 << (usize::BITS - 1);
 
-// Unit tests reach the ownership limit through real clones. Production keeps the same conservative ceiling as Arc's reference count.
-#[cfg(not(test))]
-pub(crate) const COUNT_LIMIT: usize = isize::MAX as usize;
-#[cfg(test)]
-pub(crate) const COUNT_LIMIT: usize = 128;
-
-// Each physical slot has one persistent strong ownership claim. Its availability bit, mutable lease, or complete group of shared leases owns that claim; a lease that has split views off its front holds the claim jointly with them, counted together in the slot's readers. Pool handles retain a separate owner while acquisition is possible. Closing the pool retires idle claims; outstanding leases retire theirs when returned.
+// Each physical slot has one persistent strong ownership claim. Its availability bit, or the group of buffers holding the slot, counted in its readers, owns that claim. Pool handles retain a separate owner while acquisition is possible. Closing the pool retires idle claims; outstanding holders retire theirs when the last of them returns the slot.
 pub(crate) struct Slab {
     pub(crate) slots: Box<[Slot]>,
     bytes: Box<[UnsafeCell<u8>]>,
@@ -69,7 +69,7 @@ pub(crate) struct Slab {
     alignment: usize,
 }
 
-// SAFETY: A set availability bit, one mutable lease, shared leases counted in readers, or a lease and the views split from it, counted together in readers, exclusively owns each slot. Only the mutable lease can mutate bytes, and only in its range, which no view split from it covers. Clearing an availability bit acquires the final owner's release before accessing that slot. Slots and the byte slab never move or resize.
+// SAFETY: A set availability bit, or the holders counted in readers, exclusively owns each slot. Holders write only within windows no other holder reaches, by the rules of `OwnedBuffer`, `SharedBuffer` and `StreamBuffer`. Clearing an availability bit acquires the final holder's release before accessing that slot. Slots and the byte slab never move or resize.
 unsafe impl Sync for Slab {}
 
 impl SlotPool {
@@ -103,7 +103,7 @@ impl SlotPool {
         let slab = Arc::new(Slab {
             slots: (0..buffer_count)
                 .map(|_| Slot {
-                    readers: AtomicUsize::new(0),
+                    readers: AtomicU32::new(1),
                 })
                 .collect(),
             bytes,
@@ -126,9 +126,9 @@ impl SlotPool {
         })))
     }
 
-    /// The total number of slots, including leased and shared ones.
+    /// The number of slots, including those held.
     #[inline]
-    pub fn capacity(&self) -> usize {
+    pub fn buffer_count(&self) -> usize {
         self.0.slab.slots.len()
     }
 
@@ -144,9 +144,9 @@ impl SlotPool {
         self.0.slab.alignment
     }
 
-    /// Acquire exclusive writable storage immediately, or return `None` without allocating.
+    /// A free slot, as a unique buffer whose window is the whole slot, its contents unspecified, with no room around it; `None`, without waiting, when every slot is held.
     #[inline]
-    pub fn try_acquire(&self) -> Option<BufferLease> {
+    pub fn try_acquire(&self) -> Option<OwnedBuffer> {
         for (word_index, word) in self.0.slab.free.iter().enumerate() {
             let mut available = word.load(Ordering::Relaxed);
             while available & AVAILABLE != 0 {
@@ -159,10 +159,7 @@ impl SlotPool {
                 ) {
                     Ok(_) => {
                         let index = word_index * WIDTH + bit.trailing_zeros() as usize;
-                        // SAFETY: Clearing the bit transfers its persistent slot claim to this lease.
-                        let slab =
-                            unsafe { NonNull::new_unchecked(Arc::as_ptr(&self.0.slab).cast_mut()) };
-                        return Some(BufferLease::new(slab, index, self.0.slab.size));
+                        return Some(self.0.slab.hold(index));
                     }
                     Err(current) => available = current,
                 }
@@ -171,10 +168,10 @@ impl SlotPool {
         None
     }
 
-    /// Wait for one lease, as long as it takes. Dropping the future stops waiting and takes nothing; a lease it has acquired is returned however late its caller polls again. base-scheduler's `HeapBufferPool::acquire` waits with cancellation.
-    pub async fn acquire(&self) -> BufferLease {
-        if let Some(lease) = self.try_acquire() {
-            return lease;
+    /// Wait for a free slot, as long as it takes, as [`try_acquire`](Self::try_acquire) gives it. Dropping the future stops waiting and takes nothing; a slot it has acquired is returned however late its caller polls again. base-scheduler's `HeapBufferPool::acquire` waits with cancellation.
+    pub async fn acquire(&self) -> OwnedBuffer {
+        if let Some(buffer) = self.try_acquire() {
+            return buffer;
         }
         let _waiting = Waiting::new(&self.0);
         let mut waiter = pin!(Waiter::new(&self.0.slab.waiters));
@@ -184,8 +181,8 @@ impl SlotPool {
                 // one returned before this joined is found here, and one
                 // returned after notifies.
                 let notified = waiter.as_mut().wait(context);
-                if let Some(lease) = self.try_acquire() {
-                    return Poll::Ready(lease);
+                if let Some(buffer) = self.try_acquire() {
+                    return Poll::Ready(buffer);
                 }
                 if !notified {
                     return Poll::Pending;
@@ -221,7 +218,7 @@ impl Drop for Pool {
 // address space holds fewer than 2^58 on any 64-bit target and 2^29 on a
 // 32-bit one, far below `CHANGING` at 2^63 or 2^31. The slab's reader count
 // is different: `mem::forget(shared.clone())` raises it without keeping any
-// memory, so `Slab::retain` guards it, undoing its increment and panicking.
+// memory, so `PoolSlot::share` guards it, undoing its increment and panicking.
 struct Waiting<'a>(&'a Pool);
 
 impl<'a> Waiting<'a> {
@@ -288,10 +285,29 @@ impl Pool {
 }
 
 impl Slab {
+    // The slot at `index`, whose availability bit this caller cleared, as a
+    // buffer: the bit's claim passes to the buffer, its slot's one counted
+    // holder.
+    #[inline]
+    fn hold(self: &Arc<Self>, index: usize) -> OwnedBuffer {
+        // The count is 1 already: the caller's acquiring clear of the bit
+        // ordered the last holder's release, which left it so.
+        let slot = PoolSlot {
+            // SAFETY: an `Arc`'s pointer is never null; the slot's claim
+            // keeps the slab alive while the buffer holds it.
+            slab: unsafe { NonNull::new_unchecked(Arc::as_ptr(self).cast_mut()) },
+            readers: NonNull::from(&self.slots[index].readers),
+            index,
+        };
+        // SAFETY: the slot's payload is within the slab's allocation.
+        let address = BytePointer(unsafe { NonNull::new_unchecked(self.pointer(index)) });
+        OwnedBuffer::from_parts(Owner::Pool(slot), address, self.size, 0, 0)
+    }
+
     #[inline]
     pub(crate) fn pointer(&self, index: usize) -> *mut u8 {
         assert!(index < self.slots.len());
-        // SAFETY: Every slot's complete payload fits in this stable allocation. UnsafeCell permits mutation of the individually leased range without forming a mutable reference covering other slots.
+        // SAFETY: Every slot's complete payload fits in this stable allocation. UnsafeCell permits mutation of an individually held window without forming a mutable reference covering other slots.
         unsafe {
             self.bytes
                 .as_ptr()
@@ -303,8 +319,8 @@ impl Slab {
 
     /// Consume a slot claim. After publication, the pool may close and reclaim it immediately.
     ///
-    /// SAFETY: `slab` must represent the persistent slot claim of the unique mutable lease, or of the final holder counted in readers, a shared lease or a lease holding the slot jointly with its views.
-    #[inline]
+    /// SAFETY: `slab` must represent the persistent slot claim of the final holder counted in readers.
+    #[inline(never)]
     pub(crate) unsafe fn release(slab: NonNull<Self>, index: usize) {
         // SAFETY: The caller owns this slot's claim until it is published or retired below.
         let word = unsafe { &slab.as_ref().free[index / WIDTH] };
@@ -339,44 +355,128 @@ impl Slab {
             slab.waiters.notify_one();
         }
     }
+}
 
-    /// Count one more holder in the slot's readers. Shared leases share their slot's one slab claim, so their own count is guarded: past the limit, the increment is undone and this panics, long before the count could wrap.
+/// One counted holder of a pool's slot, in the slot's readers, matched inline
+/// rather than through a provider's table: the slab, the slot's count, which
+/// cloning and dropping reach without the slab, and its index. The count
+/// comes first, where a heap block's and a vector's handles have theirs, so
+/// that a handle counts all three the same way.
+#[repr(C)]
+pub(crate) struct PoolSlot {
+    readers: NonNull<AtomicU32>,
+    slab: NonNull<Slab>,
+    index: usize,
+}
+
+const _: () = assert!(core::mem::offset_of!(PoolSlot, readers) == 0);
+
+// SAFETY: the slab is shared between threads by design, its counts are
+// atomic, and its bytes are reached only through the windows of the handles
+// holding its slots, under their rules.
+unsafe impl Send for PoolSlot {}
+// SAFETY: as for `Send`; a shared `PoolSlot` reaches only the slot's count
+// and the slab's fixed fields.
+unsafe impl Sync for PoolSlot {}
+
+impl PoolSlot {
+    // The slab, which this holder's claim keeps alive.
     #[inline]
-    pub(crate) fn retain(&self, index: usize) {
-        let readers = &self.slots[index].readers;
-        if readers.fetch_add(1, Ordering::Relaxed) >= COUNT_LIMIT {
-            too_many_readers(readers);
-        }
+    fn slab(&self) -> &Slab {
+        // SAFETY: the claim of the slot's holders keeps the slab alive.
+        unsafe { self.slab.as_ref() }
     }
 
-    /// Drop one holder counted in the slot's readers, a shared lease or a
-    /// lease holding the slot jointly with views split from it; the last
-    /// returns the slot.
-    ///
-    /// SAFETY: the caller must be one of the holders counted in readers.
+    /// The slot's count of holders, within the slab.
+    #[inline(always)]
+    pub(crate) fn readers(&self) -> &AtomicU32 {
+        // SAFETY: as for `slab`; the count is the slot's own, in the slab.
+        unsafe { self.readers.as_ref() }
+    }
+
+    /// Whether `other` holds the same slot.
     #[inline]
-    pub(crate) unsafe fn release_reader(slab: NonNull<Self>, index: usize) {
-        // SAFETY: A counted holder retains its slot claim through the final decrement.
-        if unsafe {
-            slab.as_ref().slots[index]
-                .readers
-                .fetch_sub(1, Ordering::AcqRel)
-        } == 1
-        {
-            // SAFETY: The final counted holder, a shared lease or a joint lease, transfers the unique slot claim.
-            unsafe { Self::release(slab, index) };
+    pub(crate) fn same(&self, other: &PoolSlot) -> bool {
+        self.readers == other.readers
+    }
+
+    /// Whether this is the slot's only holder, acquiring every other
+    /// holder's release of it.
+    #[inline]
+    pub(crate) fn is_unique(&self) -> bool {
+        self.readers().load(Ordering::Acquire) == 1
+    }
+
+    /// The slot's bytes.
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.slab().size
+    }
+
+    /// The slot's first byte, from which every access to it derives.
+    #[inline]
+    pub(crate) fn base(&self) -> NonNull<u8> {
+        // SAFETY: a slot's payload is within the slab's allocation.
+        unsafe { NonNull::new_unchecked(self.slab().pointer(self.index)) }
+    }
+
+    /// Whether data kept from the slot may keep it: while the pool has a
+    /// slot free, so that keeping data never starves its next acquirer.
+    #[inline]
+    pub(crate) fn keeps(&self) -> bool {
+        self.slab()
+            .free
+            .iter()
+            .any(|word| word.load(Ordering::Relaxed) & AVAILABLE != 0)
+    }
+}
+
+impl Drop for PoolSlot {
+    #[inline]
+    fn drop(&mut self) {
+        let readers = self.readers();
+        // A holder the count shows alone is the last without a
+        // read-modify-write, as for a heap block: no other holder is left to
+        // share the slot, and the acquire load orders every earlier holder's
+        // accesses before the return. Otherwise the decrement both releases
+        // this holder's accesses and, when it was the last after all, acquires
+        // the others'.
+        if readers.load(Ordering::Acquire) == 1 || last_of_several(readers) {
+            // SAFETY: the last counted holder returns the slot's claim.
+            unsafe { Slab::release(self.slab, self.index) };
         }
     }
 }
 
-// Undo an increment past the readers' limit, then panic. The holders already
-// counted keep the count above zero, so the decrement never returns the
-// slot; increments racing this one each undo their own.
-#[cold]
-#[inline(never)]
-fn too_many_readers(readers: &AtomicUsize) -> ! {
-    readers.fetch_sub(1, Ordering::Relaxed);
-    panic!("too many holders of one pool slot");
+impl PoolSlot {
+    /// Return the slot, as its last holder, from a handle that counted itself
+    /// out, alone or as the last of several, which stored the free slot's
+    /// count of 1 back.
+    ///
+    /// # Safety
+    ///
+    /// This must be the last holder, counted out.
+    #[inline(always)]
+    pub(crate) unsafe fn free(self) {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: as the caller guarantees.
+        unsafe { Slab::release(this.slab, this.index) };
+    }
+}
+
+// Whether a holder that saw others is the last after all, as when another
+// dropped its share since. The alone holder returns its slot without writing
+// the count, so that returning slots does not write the line of the counts
+// that neighbouring slots share; the last of several, alone here, stores the
+// free slot's count of 1 back, which the release that follows publishes with
+// the slot. Apart from the drop, so that its tests reach it without a race.
+#[inline(always)]
+pub(crate) fn last_of_several(readers: &AtomicU32) -> bool {
+    if readers.fetch_sub(1, Ordering::AcqRel) != 1 {
+        return false;
+    }
+    readers.store(1, Ordering::Relaxed);
+    true
 }
 
 #[cfg(test)]
