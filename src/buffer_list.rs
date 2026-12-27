@@ -609,6 +609,74 @@ impl BufferList {
         }
     }
 
+    /// Move up to `limit` bytes from the front of `from` to the end of this
+    /// list, in order, and return how many moved: all of `from` when it is no
+    /// longer. Shared segments move as handles, without a copy, split when
+    /// longer than what is left of `limit`, unless they are small enough that
+    /// [`give`](Self::give) copies them. Own data is copied into this list's
+    /// own storage when `give` would copy it, or when
+    /// [`StreamBuffer::take_front`] would copy it, so it needs no block of its
+    /// own, though this list's storage may grow to take it, and shared
+    /// otherwise, which leaves `from` writing after it.
+    ///
+    /// Unlike [`take_front`](Self::take_front), a piece moved is not kept by
+    /// its storage's class: its storage was held by `from` already, so moving
+    /// it keeps nothing more alive, as `VecDeque::append` moves elements.
+    ///
+    /// ```rust
+    /// use base_buffer::{BufferList, SharedBuffer};
+    ///
+    /// let mut staged = BufferList::new();
+    /// staged.give(SharedBuffer::from(vec![7; 4096]));
+    /// staged.extend(b"tail");
+    /// let mut frame = BufferList::new();
+    /// frame.extend(b"header");
+    /// assert_eq!(frame.append_from(&mut staged, 4098), 4098);
+    /// assert_eq!((frame.len(), staged.len()), (4104, 2));
+    /// assert_eq!(staged.front(), Some(&b"il"[..]));
+    /// ```
+    #[inline]
+    pub fn append_from(&mut self, from: &mut BufferList, limit: usize) -> usize {
+        let size = limit.min(from.len());
+        let mut left = size;
+        while left != 0 {
+            let Some(first) = &mut from.first else {
+                self.append_own(from, left);
+                break;
+            };
+            if from.front != 0 {
+                let n = from.front.min(left);
+                from.front -= n;
+                self.append_own(from, n);
+                left -= n;
+            } else if first.len() <= left {
+                let piece = from.first.take().expect("a shared segment");
+                left -= piece.len();
+                from.shared -= piece.len();
+                from.next_shared();
+                self.give(piece);
+            } else {
+                let piece = first.split_to(left);
+                from.shared -= left;
+                self.give(piece);
+                break;
+            }
+        }
+        size
+    }
+
+    // Move the first `n` bytes of `from`'s own data, which precede any shared
+    // data left in it, to the end of this list.
+    #[inline]
+    fn append_own(&mut self, from: &mut BufferList, n: usize) {
+        if self.copies(n) || !from.own.shares_front(n) {
+            self.own.extend(&from.own.data()[..n]);
+            from.own.advance(n);
+        } else {
+            self.push_shared(from.own.take_front(n));
+        }
+    }
+
     /// Take up to `limit` bytes from the front of the data, to keep beyond
     /// the list's next use: a shared segment, split when longer, shared
     /// unless it is a small part of a large storage, when it is copied into a

@@ -474,7 +474,7 @@ impl StreamBuffer {
         if n == 0 {
             return SharedBuffer::default();
         }
-        let piece = if n >= SHARE_FLOOR && bounded(n, self.capacity()) && self.shares() {
+        let piece = if self.shares_front(n) {
             self.share_front(n)
         } else {
             SharedBuffer::copy(&self.data()[..n])
@@ -484,6 +484,13 @@ impl StreamBuffer {
             self.emptied();
         }
         piece
+    }
+
+    // Whether `take_front(n)` shares the front, `n` not more than the data,
+    // rather than copying it.
+    #[inline]
+    pub(crate) fn shares_front(&self, n: usize) -> bool {
+        n >= SHARE_FLOOR && bounded(n, self.capacity()) && self.shares()
     }
 
     // Whether pieces of the storage may be shared, kept beyond the buffer's
