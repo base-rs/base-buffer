@@ -1,5 +1,9 @@
 # Releases
 
+## v0.5.1
+
+- Add `BufferList::append_from`, which moves up to a limit of another list's front to the end of this one, moving shared handles and copying small own data into the destination's own storage. ([#19](https://github.com/base-rs/base-buffer/pull/19))
+
 ## v0.5.0
 
 **Breaking changes**
