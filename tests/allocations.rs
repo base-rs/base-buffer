@@ -403,3 +403,25 @@ fn steady_state_acquire_share_views_and_return_allocate_nothing() {
     }
     assert_eq!(allocations(), before);
 }
+
+#[test]
+fn frames_moved_from_a_staged_list_allocate_nothing() {
+    let payload = SharedBuffer::from(vec![7u8; 16_384]);
+    let mut staged = BufferList::new();
+    let mut list = BufferList::new();
+    // A header written first, then up to a frame's payload moved after it:
+    // shared payloads split, and small ones and own data copied.
+    assert_eq!(
+        steady(&mut list, |list| {
+            staged.give(payload.clone());
+            staged.extend(b"own tail");
+            staged.give(SharedBuffer::from_static(b"small"));
+            while !staged.is_empty() {
+                list.extend(&[0; 9]);
+                list.append_from(&mut staged, 5000);
+            }
+            assert_eq!(list.len(), 4 * 9 + 16_384 + 8 + 5);
+        }),
+        0
+    );
+}

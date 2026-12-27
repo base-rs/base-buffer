@@ -564,3 +564,194 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
         }
     }
 }
+
+fn bytes(list: &BufferList) -> Vec<u8> {
+    list.segments().flatten().copied().collect()
+}
+
+#[test]
+fn appending_from_a_list_moves_its_front_in_order() {
+    // Own data before, between and after shared segments, large and small.
+    let mut from = BufferList::new();
+    from.extend(b"front ");
+    from.give(SharedBuffer::from_static(&LARGE));
+    from.extend(b" between ");
+    from.give(SharedBuffer::from_static(&MORE));
+    from.give(SharedBuffer::from_static(b" small "));
+    from.extend(b"after");
+    let whole = bytes(&from);
+    let mut to = BufferList::new();
+    to.extend(b"header");
+    let mut expected = b"header".to_vec();
+    // Every limit splits somewhere else: within the front, a shared
+    // segment, own data between, and past the end.
+    let mut moved = 0;
+    for limit in [0, 3, 1000, 2052, 1, 7, 2000, 60, usize::MAX] {
+        let before = from.len();
+        let n = to.append_from(&mut from, limit);
+        assert_eq!(n, limit.min(before));
+        expected.extend(&whole[moved..moved + n]);
+        moved += n;
+        assert_eq!(bytes(&to), expected);
+        assert_eq!(bytes(&from), &whole[moved..]);
+        assert_eq!(from.len(), whole.len() - moved);
+    }
+    assert!(from.is_empty());
+    assert_eq!(to.append_from(&mut from, 10), 0);
+    // The emptied list is whole for its next use.
+    from.extend(b"next");
+    from.give(SharedBuffer::from_static(&LARGE));
+    assert_eq!(to.append_from(&mut from, usize::MAX), 2052);
+    expected.extend(b"next");
+    expected.extend(LARGE);
+    assert_eq!(bytes(&to), expected);
+}
+
+#[test]
+fn appending_from_a_list_moves_shared_segments_without_a_copy() {
+    let large = SharedBuffer::from(vec![1u8; 8192]);
+    let mut from = BufferList::new();
+    from.give(large.clone());
+    let mut to = BufferList::new();
+    to.extend(b"header");
+    // Split, the front moved as a handle, the rest left in place.
+    assert_eq!(to.append_from(&mut from, 5000), 5000);
+    assert_eq!(to.segments().nth(1).unwrap().as_ptr(), large.as_ptr());
+    assert_eq!(from.front().unwrap().as_ptr(), large[5000..].as_ptr());
+    // Whole.
+    assert_eq!(to.append_from(&mut from, usize::MAX), 3192);
+    assert_eq!(
+        to.segments().nth(2).unwrap().as_ptr(),
+        large[5000..].as_ptr()
+    );
+    // A small one is copied, as `give` copies it.
+    let small = SharedBuffer::from(vec![2u8; 100]);
+    from.give(small.clone());
+    from.push(small.clone());
+    assert_eq!(to.append_from(&mut from, usize::MAX), 200);
+    assert_eq!(to.segments().len(), 4);
+    assert!(
+        to.segments()
+            .all(|segment| segment.as_ptr() != small.as_ptr())
+    );
+    // A small piece split from a large segment is copied too, after the
+    // header, rather than kept as a segment of its own.
+    let mut from = BufferList::new();
+    from.give(large.clone());
+    let mut to = BufferList::new();
+    to.extend(b"header");
+    assert_eq!(to.append_from(&mut from, 100), 100);
+    assert_eq!(to.segments().len(), 1);
+    assert_eq!(to.len(), 106);
+}
+
+#[test]
+fn appending_exactly_a_shared_segment_leaves_no_empty_one() {
+    let mut from = BufferList::new();
+    from.give(SharedBuffer::from(vec![1u8; 4096]));
+    from.give(SharedBuffer::from(vec![2u8; 4096]));
+    let mut to = BufferList::new();
+    assert_eq!(to.append_from(&mut from, 4096), 4096);
+    assert_eq!(to.segments().len(), 1);
+    assert_eq!(from.segments().len(), 1);
+    assert_eq!(from.front(), Some(&[2u8; 4096][..]));
+}
+
+#[test]
+fn appending_from_a_list_shares_or_copies_own_data_as_taking_would() {
+    // Most of the own storage: shared.
+    let mut from = BufferList::new();
+    from.own_mut().reserve(4096);
+    from.extend(&[3; 4096]);
+    let address = from.front().unwrap().as_ptr();
+    let mut to = BufferList::new();
+    to.extend(b"header");
+    assert_eq!(to.append_from(&mut from, usize::MAX), 4096);
+    assert_eq!(to.segments().nth(1).unwrap().as_ptr(), address);
+    // A small part of a large storage: copied into the own storage, after
+    // the header, rather than into a block of its own.
+    let mut from = BufferList::new();
+    from.extend(&[4; 60_000]);
+    let mut to = BufferList::new();
+    to.extend(b"header");
+    assert_eq!(to.append_from(&mut from, 2000), 2000);
+    assert_eq!(to.segments().len(), 1);
+    assert_eq!(&to.front().unwrap()[..6], b"header");
+    assert_eq!(from.len(), 58_000);
+    // Own data small enough to give is copied.
+    from.clear();
+    from.extend(b"small");
+    to.clear();
+    assert_eq!(to.append_from(&mut from, usize::MAX), 5);
+    assert_eq!(to.front(), Some(&b"small"[..]));
+    // Own data that taking would share, being most of its storage, is still
+    // copied when it is small enough that `give` copies it.
+    let mut probe = BufferList::with_read_size(1024);
+    probe.extend(&[5; 800]);
+    let address = probe.front().unwrap().as_ptr();
+    assert_eq!(probe.take_front(800).unwrap().as_ptr(), address);
+    let mut from = BufferList::with_read_size(1024);
+    from.extend(&[5; 800]);
+    let address = from.front().unwrap().as_ptr();
+    let mut to = BufferList::new();
+    to.extend(b"header");
+    assert_eq!(to.append_from(&mut from, usize::MAX), 800);
+    assert_eq!(to.segments().len(), 1);
+    assert_ne!(to.front().unwrap()[6..].as_ptr(), address);
+}
+
+#[test]
+fn appending_from_random_lists_keeps_both_whole() {
+    // xorshift, so that the sequence repeats without a dependency.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    let large = SharedBuffer::from((0..8192).map(|i| i as u8).collect::<Vec<u8>>());
+    let rounds = if cfg!(miri) { 60 } else { 2000 };
+    let mut lists = [BufferList::new(), BufferList::new()];
+    let mut models = [Vec::new(), Vec::new()];
+    for _ in 0..rounds {
+        let which = next(2);
+        match next(5) {
+            0 => {
+                let start = next(8192);
+                let end = start + next(8193 - start);
+                lists[which].give(large.range(start..end));
+                models[which].extend(&large[start..end]);
+            }
+            1 => {
+                let bytes = vec![next(256) as u8; next(3000)];
+                lists[which].extend(&bytes);
+                models[which].extend(&bytes);
+            }
+            2 => {
+                let n = next(models[which].len() + 1);
+                lists[which].advance(n);
+                models[which].drain(..n);
+            }
+            _ => {
+                let [first, second] = &mut lists;
+                let (to, from) = if which == 0 {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                let limit = next(10_000);
+                let n = to.append_from(from, limit);
+                let other = 1 - which;
+                assert_eq!(n, limit.min(models[other].len()));
+                let moved: Vec<u8> = models[other].drain(..n).collect();
+                models[which].extend(moved);
+            }
+        }
+        for (list, model) in lists.iter().zip(&models) {
+            assert_eq!(list.len(), model.len());
+            assert_eq!(&bytes(list), model);
+            assert!(list.segments().all(|segment| !segment.is_empty()));
+        }
+    }
+}
