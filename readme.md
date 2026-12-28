@@ -45,6 +45,11 @@ The [design](design/buffers.md) records the requirements, decisions and safety r
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.5.1
+
+- Publish each release when its pull request merges, using Bake Cargo 0.15.0. ([#20](https://github.com/base-rs/base-buffer/pull/20))
+- Add `BufferList::append_from`, which moves up to a limit of another list's front to the end of this one, moving shared handles and copying small own data into the destination's own storage. ([#19](https://github.com/base-rs/base-buffer/pull/19))
+
 ### v0.5.0
 
 **Breaking changes**
@@ -66,18 +71,6 @@ See [releases.md](releases.md) for the full release history.
 ### v0.4.1
 
 - Wake a pool's waiters after releasing their list, so that a waker may return a slot, or poll or drop an acquire, of the same pool within wake. ([#14](https://github.com/base-rs/base-buffer/pull/14))
-
-### v0.4.0
-
-**Breaking changes**
-
-- `StreamBuffer::with_pool` and `BufferList::with_pool`, which took base-scheduler's `HeapBufferPool`, are replaced by `with_provider(impl Provider)`; replace `.with_pool(pool)` with `.with_provider(pool)`, which base-scheduler 0.8's `HeapBufferPool` implements, or pass a `SlotPool`. ([#12](https://github.com/base-rs/base-buffer/pull/12))
-- base-buffer no longer depends on base-scheduler: the owned-I/O traits its types implement, and `BufferSlice`, are base-buffer's own, and `SharedBuffer` converts from a `SharedLease`, or a `BufferSlice` of one, in place of base-scheduler 0.7's `FrozenBuffer`; base-scheduler 0.8 re-exports these types, so use base-buffer 0.4 with base-scheduler 0.8, since 0.7's traits are different traits. ([#12](https://github.com/base-rs/base-buffer/pull/12))
-- the crate is `no_std` without its default `std` feature, and `IoBufSequence::io_slices`, `IoBufSequenceMut::io_slices_mut` and `BufferList::fill_io_slices`, which return `std::io::IoSlice`s, exist only with it; a build that turns default features off and uses them adds `features = ["std"]`. ([#12](https://github.com/base-rs/base-buffer/pull/12))
-
-**Changes**
-
-- Make base-buffer a no_std bottom crate holding the owned-I/O traits and the slot pool, moved from base-scheduler, with stream buffers and lists taking slots from any Provider. ([#12](https://github.com/base-rs/base-buffer/pull/12))
 
 <!-- bake-readme:releases:end -->
 
