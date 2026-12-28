@@ -163,11 +163,12 @@ fn availability_words_preserve_exact_capacity_and_stable_storage() {
     }
 }
 
-// The free count follows every holder: owned, split and shared buffers, a
-// stream buffer and the pieces it hands out, across availability words and
-// threads, and a waiter's flags on the words do not count as slots.
+// The available count follows every holder: owned, split and shared buffers,
+// a stream buffer, the piece it hands out, cleared or not, and its loan,
+// across availability words and threads, and a waiter's flags on the words
+// do not count as slots.
 #[test]
-fn the_free_count_is_the_slots_no_buffer_holds() {
+fn the_available_count_is_the_slots_no_buffer_holds() {
     let count = usize::BITS as usize + 3;
     let pool = SlotPool::new(count, 4096).unwrap();
     assert_eq!(pool.available_count(), count);
@@ -181,9 +182,18 @@ fn the_free_count_is_the_slots_no_buffer_holds() {
     input.filled(4000);
     let piece = input.take_front(3000);
     assert_eq!(pool.available_count(), count - 2);
-    drop(input);
+    // Cleared, the buffer lets its slot go, which the piece still holds.
+    input.clear();
     assert_eq!(pool.available_count(), count - 2);
     drop(piece);
+    assert_eq!(pool.available_count(), count - 1);
+    // A loan of the buffer's room holds its slot after the buffer is gone.
+    input.spare_up_to(4000);
+    assert_eq!(pool.available_count(), count - 2);
+    let loan = input.lend(2000);
+    drop(input);
+    assert_eq!(pool.available_count(), count - 2);
+    drop(loan);
     assert_eq!(pool.available_count(), count - 1);
     drop((front, shared));
     assert_eq!(pool.available_count(), count - 1);

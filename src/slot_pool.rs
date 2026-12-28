@@ -144,7 +144,7 @@ impl SlotPool {
         self.0.slab.slots.len()
     }
 
-    /// The number of free slots, those no buffer holds: [`buffer_count`](Self::buffer_count) once every buffer holding a slot is dropped. Another thread acquiring or returning a slot may change it at once, so it says what was free when it was read; to an owner that alone acquires from the pool, a count of `buffer_count` says that nothing it handed out is still held. It reads the availability words, one for every 62 slots on a 64-bit target, without writing them.
+    /// The number of slots available, those no buffer holds: [`buffer_count`](Self::buffer_count) once every buffer holding a slot is dropped. It reads each availability word in turn, one for every 62 slots on a 64-bit target, without writing them, so while other threads acquire slots as well as return them, the count is approximate; to an owner that alone acquires from the pool, whom other threads only return slots to, a count of `buffer_count` says that nothing it handed out is still held. It orders nothing: dropping the pool, or acquiring a slot, acquires the returns itself. The slab is freed once every slot is returned and every handle dropped, including those stream buffers and lists keep as their provider.
     #[inline]
     pub fn available_count(&self) -> usize {
         self.0
