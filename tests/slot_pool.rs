@@ -27,6 +27,33 @@ fn pools_validate_capacity_and_recycle_stable_initialized_storage() {
 }
 
 #[test]
+fn a_slot_reads_as_zeros_when_first_handed_out_and_as_its_holder_left_it_after() {
+    // Heap memory the slab may reuse, written first, so that a slot handed
+    // out without zeroing would show it. Seventy slots span more than one
+    // availability word.
+    let (count, size) = (70, 64);
+    drop(vec![0xa5u8; count * size]);
+    let pool = SlotPool::new(count, size).unwrap();
+    let mut slots: Vec<_> = (0..count).map(|_| pool.try_acquire().unwrap()).collect();
+    for (index, slot) in slots.iter_mut().enumerate() {
+        assert_eq!(slot.as_ref(), [0; 64], "slot {index} fresh");
+        slot.as_mut().fill(index as u8 + 1);
+    }
+    let pointers: Vec<_> = slots.iter().map(|slot| slot.as_ref().as_ptr()).collect();
+    // Returned and handed out again, each slot keeps the bytes it was left
+    // with: it is not zeroed again.
+    drop(slots);
+    let again: Vec<_> = (0..count).map(|_| pool.try_acquire().unwrap()).collect();
+    for (index, pointer) in pointers.iter().enumerate() {
+        let slot = again
+            .iter()
+            .find(|slot| slot.as_ref().as_ptr() == *pointer)
+            .unwrap();
+        assert_eq!(slot.as_ref(), [index as u8 + 1; 64], "slot {index} reused");
+    }
+}
+
+#[test]
 fn shared_slots_hold_storage_until_the_final_cross_thread_return() {
     let pool = SlotPool::new(1, 16).unwrap();
     let mut buffer = pool.try_acquire().unwrap();
