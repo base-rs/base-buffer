@@ -4,21 +4,22 @@
 use crate::block::BytePointer;
 use crate::storage::Owner;
 use crate::{BufferPoolOptions, BufferPoolOptionsError, OwnedBuffer};
-use alloc::{boxed::Box, sync::Arc, vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     cell::UnsafeCell,
     future::poll_fn,
     mem::ManuallyDrop,
+    mem::MaybeUninit,
     pin::pin,
     ptr::NonNull,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     task::Poll,
 };
 use waiters::{Waiter, Waiters};
 
 mod waiters;
 
-/// A bounded, shareable pool of fixed-size, initialized slots, which it hands out as [`OwnedBuffer`]s whose window is the whole slot. Construction reserves all the storage; acquiring a slot, sharing it, and returning it allocate nothing.
+/// A bounded, shareable pool of fixed-size, initialized slots, which it hands out as [`OwnedBuffer`]s whose window is the whole slot. Construction reserves all the storage, uninitialized, and each slot is zeroed once, the first time it is handed out, never again when it is reused; acquiring a slot, sharing it, and returning it allocate nothing.
 ///
 /// Clones share the same slots. A pool may be shared across connections and file pipelines; exhaustion waits, with [`acquire`](Self::acquire), instead of growing the pool, and every buffer holding a slot, including a [`SharedBuffer`](crate::SharedBuffer) frozen from one or a piece shared from a stream buffer's slot, counts against it until the last is dropped, when the slot returns to the pool. Slots stay valid after the pool itself is dropped. base-scheduler's `HeapBufferPool` wraps it to wait with cancellation.
 ///
@@ -31,6 +32,11 @@ pub(crate) struct Slot {
     // holder an acquire makes, so that neither taking it nor returning it
     // from its one holder writes the count.
     pub(crate) readers: AtomicU32,
+    // Whether the slot's bytes were zeroed, when it was first handed out.
+    // Only the slot's exclusive holder reads or writes it, while handing the
+    // slot out, ordered after the slot's previous holder by the availability
+    // bit's acquire and release, so it needs no ordering of its own.
+    zeroed: AtomicBool,
 }
 
 pub(crate) struct Pool {
@@ -58,7 +64,8 @@ const CHANGING: usize = 1 << (usize::BITS - 1);
 // Each physical slot has one persistent strong ownership claim. Its availability bit, or the group of buffers holding the slot, counted in its readers, owns that claim. Pool handles retain a separate owner while acquisition is possible. Closing the pool retires idle claims; outstanding holders retire theirs when the last of them returns the slot.
 pub(crate) struct Slab {
     pub(crate) slots: Box<[Slot]>,
-    bytes: Box<[UnsafeCell<u8>]>,
+    // Uninitialized until each slot is first handed out, which zeroes it.
+    bytes: Box<[UnsafeCell<MaybeUninit<u8>>]>,
     offset: usize,
     stride: usize,
     // One bit per stable slot; the final word never advertises unused indices.
@@ -78,7 +85,7 @@ impl SlotPool {
         Self::with_options(BufferPoolOptions::new(buffer_count, buffer_size))
     }
 
-    /// Reserve one contiguous initialized allocation. Slot starts satisfy the requested alignment; padding is outside the usable payload budget.
+    /// Reserve one contiguous allocation, uninitialized until each slot is first handed out, which zeroes it. Slot starts satisfy the requested alignment; padding is outside the usable payload budget.
     ///
     /// Returns [`BufferPoolOptionsError`] if `buffer_count` or `buffer_size` is zero, the alignment is not a power of two, or the total allocation is not representable.
     pub fn with_options(options: BufferPoolOptions) -> Result<Self, BufferPoolOptionsError> {
@@ -90,10 +97,13 @@ impl SlotPool {
         } = options;
         let stride = (buffer_size + alignment - 1) & !(alignment - 1);
         let allocation_size = (buffer_count - 1) * stride + buffer_size + alignment - 1;
-        let bytes = vec![0u8; allocation_size].into_boxed_slice();
+        // Uninitialized, so that building a pool neither writes nor faults in
+        // its slab: each slot is zeroed when it is first handed out.
+        let bytes = Box::<[u8]>::new_uninit_slice(allocation_size);
         let offset = (bytes.as_ptr() as usize).wrapping_neg() & (alignment - 1);
-        // SAFETY: UnsafeCell<u8> has exactly u8's layout and drop behavior. The allocation remains owned, initialized, and fixed in size; references are created only for individually owned slots.
-        let bytes = unsafe { Box::from_raw(Box::into_raw(bytes) as *mut [UnsafeCell<u8>]) };
+        // SAFETY: UnsafeCell<MaybeUninit<u8>> has exactly MaybeUninit<u8>'s layout and drop behavior. The allocation remains owned and fixed in size; references are created only for individually owned slots.
+        let bytes =
+            unsafe { Box::from_raw(Box::into_raw(bytes) as *mut [UnsafeCell<MaybeUninit<u8>>]) };
         let free = (0..buffer_count.div_ceil(WIDTH))
             .map(|word| {
                 let bits = (buffer_count - word * WIDTH).min(WIDTH);
@@ -104,6 +114,7 @@ impl SlotPool {
             slots: (0..buffer_count)
                 .map(|_| Slot {
                     readers: AtomicU32::new(1),
+                    zeroed: AtomicBool::new(false),
                 })
                 .collect(),
             bytes,
@@ -299,8 +310,19 @@ impl Slab {
             readers: NonNull::from(&self.slots[index].readers),
             index,
         };
+        let pointer = self.pointer(index);
+        let zeroed = &self.slots[index].zeroed;
+        if !zeroed.load(Ordering::Relaxed) {
+            // SAFETY: the slot's payload, `size` bytes from `pointer`, is
+            // within the slab's allocation, and this caller holds the slot
+            // alone: no reference to its bytes exists. Writing initializes
+            // them, as every buffer reaching a slot requires; it is never
+            // written again by the pool, so a reused slot keeps its bytes.
+            unsafe { pointer.write_bytes(0, self.size) };
+            zeroed.store(true, Ordering::Relaxed);
+        }
         // SAFETY: the slot's payload is within the slab's allocation.
-        let address = BytePointer(unsafe { NonNull::new_unchecked(self.pointer(index)) });
+        let address = BytePointer(unsafe { NonNull::new_unchecked(pointer) });
         OwnedBuffer::from_parts(Owner::Pool(slot), address, self.size, 0, 0)
     }
 
