@@ -170,17 +170,24 @@ fn availability_words_preserve_exact_capacity_and_stable_storage() {
 #[test]
 fn the_available_count_is_the_slots_no_buffer_holds() {
     let count = usize::BITS as usize + 3;
-    let pool = SlotPool::new(count, 4096).unwrap();
+    // Miri takes minutes over 4 KiB slots, so under it the slots are 1 KiB,
+    // still long enough for the buffer to share its pieces.
+    let (size, front, read, piece, loan) = if cfg!(miri) {
+        (1024, 256, 1000, 750, 500)
+    } else {
+        (4096, 1024, 4000, 3000, 2000)
+    };
+    let pool = SlotPool::new(count, size).unwrap();
     assert_eq!(pool.available_count(), count);
     let mut owned = pool.try_acquire().unwrap();
-    let front = owned.split_to(1024);
+    let front = owned.split_to(front);
     let shared = owned.share();
     let copy = shared.clone();
     assert_eq!(pool.available_count(), count - 1);
-    let mut input = base_buffer::StreamBuffer::with_read_size(4096).with_provider(pool.clone());
-    input.spare_up_to(4000).fill(7);
-    input.filled(4000);
-    let piece = input.take_front(3000);
+    let mut input = base_buffer::StreamBuffer::with_read_size(size).with_provider(pool.clone());
+    input.spare_up_to(read).fill(7);
+    input.filled(read);
+    let piece = input.take_front(piece);
     assert_eq!(pool.available_count(), count - 2);
     // Cleared, the buffer lets its slot go, which the piece still holds.
     input.clear();
@@ -188,9 +195,9 @@ fn the_available_count_is_the_slots_no_buffer_holds() {
     drop(piece);
     assert_eq!(pool.available_count(), count - 1);
     // A loan of the buffer's room holds its slot after the buffer is gone.
-    input.spare_up_to(4000);
+    input.spare_up_to(read);
     assert_eq!(pool.available_count(), count - 2);
-    let loan = input.lend(2000);
+    let loan = input.lend(loan);
     drop(input);
     assert_eq!(pool.available_count(), count - 2);
     drop(loan);
