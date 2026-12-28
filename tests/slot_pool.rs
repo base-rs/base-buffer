@@ -163,6 +163,46 @@ fn availability_words_preserve_exact_capacity_and_stable_storage() {
     }
 }
 
+// The free count follows every holder: owned, split and shared buffers, a
+// stream buffer and the pieces it hands out, across availability words and
+// threads, and a waiter's flags on the words do not count as slots.
+#[test]
+fn the_free_count_is_the_slots_no_buffer_holds() {
+    let count = usize::BITS as usize + 3;
+    let pool = SlotPool::new(count, 4096).unwrap();
+    assert_eq!(pool.available_count(), count);
+    let mut owned = pool.try_acquire().unwrap();
+    let front = owned.split_to(1024);
+    let shared = owned.share();
+    let copy = shared.clone();
+    assert_eq!(pool.available_count(), count - 1);
+    let mut input = base_buffer::StreamBuffer::with_read_size(4096).with_provider(pool.clone());
+    input.spare_up_to(4000).fill(7);
+    input.filled(4000);
+    let piece = input.take_front(3000);
+    assert_eq!(pool.available_count(), count - 2);
+    drop(input);
+    assert_eq!(pool.available_count(), count - 2);
+    drop(piece);
+    assert_eq!(pool.available_count(), count - 1);
+    drop((front, shared));
+    assert_eq!(pool.available_count(), count - 1);
+    std::thread::spawn(move || drop(copy)).join().unwrap();
+    assert_eq!(pool.available_count(), count);
+    // Every slot held, in both words, and a waiter flagging them.
+    let held: Vec<_> = (0..count).map(|_| pool.try_acquire().unwrap()).collect();
+    assert_eq!(pool.available_count(), 0);
+    let mut waiting = pin!(pool.acquire());
+    assert!(block_on(poll_once(waiting.as_mut())).is_none());
+    assert_eq!(pool.available_count(), 0);
+    drop(held);
+    // The waiter takes one slot as it is polled again.
+    let taken = block_on(waiting);
+    assert_eq!(pool.available_count(), count - 1);
+    drop(taken);
+    assert_eq!(pool.available_count(), count);
+}
+
 #[test]
 fn concurrent_checkouts_exclusively_own_their_slots() {
     let pool = SlotPool::new(8, 64).unwrap();
