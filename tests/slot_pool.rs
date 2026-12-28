@@ -163,6 +163,63 @@ fn availability_words_preserve_exact_capacity_and_stable_storage() {
     }
 }
 
+// The available count follows every holder: owned, split and shared buffers,
+// a stream buffer, the piece it hands out, cleared or not, and its loan,
+// across availability words and threads, and a waiter's flags on the words
+// do not count as slots.
+#[test]
+fn the_available_count_is_the_slots_no_buffer_holds() {
+    let count = usize::BITS as usize + 3;
+    // Miri takes minutes over 4 KiB slots, so under it the slots are 1 KiB,
+    // still long enough for the buffer to share its pieces.
+    let (size, front, read, piece, loan) = if cfg!(miri) {
+        (1024, 256, 1000, 750, 500)
+    } else {
+        (4096, 1024, 4000, 3000, 2000)
+    };
+    let pool = SlotPool::new(count, size).unwrap();
+    assert_eq!(pool.available_count(), count);
+    let mut owned = pool.try_acquire().unwrap();
+    let front = owned.split_to(front);
+    let shared = owned.share();
+    let copy = shared.clone();
+    assert_eq!(pool.available_count(), count - 1);
+    let mut input = base_buffer::StreamBuffer::with_read_size(size).with_provider(pool.clone());
+    input.spare_up_to(read).fill(7);
+    input.filled(read);
+    let piece = input.take_front(piece);
+    assert_eq!(pool.available_count(), count - 2);
+    // Cleared, the buffer lets its slot go, which the piece still holds.
+    input.clear();
+    assert_eq!(pool.available_count(), count - 2);
+    drop(piece);
+    assert_eq!(pool.available_count(), count - 1);
+    // A loan of the buffer's room holds its slot after the buffer is gone.
+    input.spare_up_to(read);
+    assert_eq!(pool.available_count(), count - 2);
+    let loan = input.lend(loan);
+    drop(input);
+    assert_eq!(pool.available_count(), count - 2);
+    drop(loan);
+    assert_eq!(pool.available_count(), count - 1);
+    drop((front, shared));
+    assert_eq!(pool.available_count(), count - 1);
+    std::thread::spawn(move || drop(copy)).join().unwrap();
+    assert_eq!(pool.available_count(), count);
+    // Every slot held, in both words, and a waiter flagging them.
+    let held: Vec<_> = (0..count).map(|_| pool.try_acquire().unwrap()).collect();
+    assert_eq!(pool.available_count(), 0);
+    let mut waiting = pin!(pool.acquire());
+    assert!(block_on(poll_once(waiting.as_mut())).is_none());
+    assert_eq!(pool.available_count(), 0);
+    drop(held);
+    // The waiter takes one slot as it is polled again.
+    let taken = block_on(waiting);
+    assert_eq!(pool.available_count(), count - 1);
+    drop(taken);
+    assert_eq!(pool.available_count(), count);
+}
+
 #[test]
 fn concurrent_checkouts_exclusively_own_their_slots() {
     let pool = SlotPool::new(8, 64).unwrap();
