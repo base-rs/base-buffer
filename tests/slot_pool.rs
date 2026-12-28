@@ -29,8 +29,8 @@ fn pools_validate_capacity_and_recycle_stable_initialized_storage() {
 #[test]
 fn a_slot_reads_as_zeros_when_first_handed_out_and_as_its_holder_left_it_after() {
     // Heap memory the slab may reuse, written first, so that a slot handed
-    // out without zeroing would show it. Seventy slots span two availability
-    // words.
+    // out without zeroing would show it. Seventy slots span more than one
+    // availability word.
     let (count, size) = (70, 64);
     drop(vec![0xa5u8; count * size]);
     let pool = SlotPool::new(count, size).unwrap();
@@ -44,16 +44,13 @@ fn a_slot_reads_as_zeros_when_first_handed_out_and_as_its_holder_left_it_after()
     // with: it is not zeroed again.
     drop(slots);
     let again: Vec<_> = (0..count).map(|_| pool.try_acquire().unwrap()).collect();
-    let mut seen = 0;
     for (index, pointer) in pointers.iter().enumerate() {
         let slot = again
             .iter()
             .find(|slot| slot.as_ref().as_ptr() == *pointer)
             .unwrap();
         assert_eq!(slot.as_ref(), [index as u8 + 1; 64], "slot {index} reused");
-        seen += 1;
     }
-    assert_eq!(seen, count);
 }
 
 #[test]

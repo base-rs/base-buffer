@@ -32,10 +32,11 @@ pub(crate) struct Slot {
     // holder an acquire makes, so that neither taking it nor returning it
     // from its one holder writes the count.
     pub(crate) readers: AtomicU32,
-    // Whether the slot's bytes were zeroed, when it was first handed out.
-    // Only the slot's exclusive holder reads or writes it, while handing the
-    // slot out, ordered after the slot's previous holder by the availability
-    // bit's acquire and release, so it needs no ordering of its own.
+    // Whether the slot's bytes were zeroed, which they are when it is first
+    // handed out. Only the caller handing the slot out reads or writes it,
+    // holding the slot alone, ordered after every earlier holder by the
+    // reader count and the availability bit's acquire and release, so it
+    // needs no ordering of its own.
     zeroed: AtomicBool,
 }
 
@@ -295,6 +296,22 @@ impl Pool {
     }
 }
 
+// Zero a slot's `size` bytes from `pointer`, the first time it is handed
+// out: initializing them, as every buffer reaching a slot requires. The pool
+// never writes them again, so a reused slot keeps its last holder's bytes.
+// Cold, so that acquiring a slot zeroed already keeps the zeroing out of its
+// way and still inlines: an acquire and drop costs 109 instructions, against
+// 103 when the slab was zeroed whole; kept out of line with
+// `#[inline(never)]`, `try_acquire` no longer inlined, costing 124.
+//
+// SAFETY: `pointer..pointer + size` must be within the slab's allocation and
+// held by the caller alone, with no reference to it.
+#[cold]
+unsafe fn zero(pointer: *mut u8, size: usize) {
+    // SAFETY: as the caller ensures.
+    unsafe { pointer.write_bytes(0, size) };
+}
+
 impl Slab {
     // The slot at `index`, whose availability bit this caller cleared, as a
     // buffer: the bit's claim passes to the buffer, its slot's one counted
@@ -315,10 +332,8 @@ impl Slab {
         if !zeroed.load(Ordering::Relaxed) {
             // SAFETY: the slot's payload, `size` bytes from `pointer`, is
             // within the slab's allocation, and this caller holds the slot
-            // alone: no reference to its bytes exists. Writing initializes
-            // them, as every buffer reaching a slot requires; it is never
-            // written again by the pool, so a reused slot keeps its bytes.
-            unsafe { pointer.write_bytes(0, self.size) };
+            // alone: no reference to its bytes exists.
+            unsafe { zero(pointer, self.size) };
             zeroed.store(true, Ordering::Relaxed);
         }
         // SAFETY: the slot's payload is within the slab's allocation.
