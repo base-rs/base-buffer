@@ -1,5 +1,9 @@
 # Releases
 
+## v0.5.3
+
+- Share kept pieces of a stream buffer's storage within a bound, and allocate its heap storage zeroed. ([#28](https://github.com/base-rs/base-buffer/pull/28))
+
 ## v0.5.2
 
 - Add `SlotPool::available_count`, the number of slots no buffer holds, so that a pool's owner can tell when every slot it handed out is back. ([#26](https://github.com/base-rs/base-buffer/pull/26))

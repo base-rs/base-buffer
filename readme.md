@@ -45,6 +45,10 @@ The [design](design/buffers.md) records the requirements, decisions and safety r
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.5.3
+
+- Share kept pieces of a stream buffer's storage within a bound, and allocate its heap storage zeroed. ([#28](https://github.com/base-rs/base-buffer/pull/28))
+
 ### v0.5.2
 
 - Add `SlotPool::available_count`, the number of slots no buffer holds, so that a pool's owner can tell when every slot it handed out is back. ([#26](https://github.com/base-rs/base-buffer/pull/26))
@@ -56,24 +60,6 @@ See [releases.md](releases.md) for the full release history.
 
 - Publish each release when its pull request merges, using Bake Cargo 0.15.0. ([#20](https://github.com/base-rs/base-buffer/pull/20))
 - Add `BufferList::append_from`, which moves up to a limit of another list's front to the end of this one, moving shared handles and copying small own data into the destination's own storage. ([#19](https://github.com/base-rs/base-buffer/pull/19))
-
-### v0.5.0
-
-**Breaking changes**
-
-- `SlotPool::try_acquire` and `acquire` return an `OwnedBuffer` whose window is the whole slot, and `BufferLease`, `SharedLease` and `ReceiveBuffer` are removed; use `OwnedBuffer::share` where a lease was frozen, `OwnedBuffer::split_to` followed by `share()` where a lease was split, since the old split gave a shared piece, `SharedBuffer::try_unique` where `is_unique` was asked, and `SharedBuffer::range` where a `SharedLease` was viewed; `SharedBuffer` converts from an `OwnedBuffer` in place of a `SharedLease` or a `BufferSlice` of one. A stream buffer reclaims its storage itself; where a lease was reclaimed after its pieces were dropped, share it and take it back with `try_unique`, which succeeds once no piece remains and gives the window that was left, with the rest of the slot as room, where `reclaim` widened it to the whole slot. ([#17](https://github.com/base-rs/base-buffer/pull/17))
-- `SlotPool::capacity` is renamed `buffer_count`. ([#17](https://github.com/base-rs/base-buffer/pull/17))
-- `Provider` requires `allocate(payload) -> Option<OwnedBuffer>`, which returns storage with the room the provider reserves, in place of `slot_pool(&self) -> &SlotPool`, which is no longer to be implemented; it gains `reservation()`, returning `Reservation::NONE` by default, and `StreamBuffer::with_provider` and `BufferList::with_provider` take a provider that is `Send + Sync + 'static`. A provider over a `SlotPool` passes the pool itself, which implements `Provider`, or delegates to it with `self.pool.allocate(payload)`, which reserves no room, composing a `Layer` over the pool to declare some, and drops its `slot_pool` implementation. ([#17](https://github.com/base-rs/base-buffer/pull/17))
-- `StreamBufferLoan` is replaced by `OwnedBuffer`: `StreamBuffer::lend(limit)` replaces `lend()` and `lend_up_to(limit)`, `restore` takes the `OwnedBuffer` back, and `take_loan` and `From<StreamBufferLoan> for StreamBuffer` are removed; replace `lend()` with `lend(usize::MAX)` and `lend_up_to(n)` with `lend(n)`, and lend one stream buffer's room to another with `lend_to` and take it back with `restore_from` where a loan was taken out or made into a stream buffer. ([#17](https://github.com/base-rs/base-buffer/pull/17))
-- `StreamBuffer::share(bytes, before)` becomes `share(bytes)`, which shares as `before` 0 did; drop the second argument. ([#17](https://github.com/base-rs/base-buffer/pull/17))
-- `BufferList::iter`, `count` and `data` are removed, and `data_mut` is renamed `make_contiguous`; use `segments()` for `iter()`, `segments().len()` for `count()`, and `front()`, which returns `None` for an empty list, for `data()`, which gave the front segment or an empty slice. ([#17](https://github.com/base-rs/base-buffer/pull/17))
-- `SharedBuffer::as_mut_slice` is removed; use `try_unique`, which gives the last holder an `OwnedBuffer`, and its `data_mut`. ([#17](https://github.com/base-rs/base-buffer/pull/17))
-- `BufferList::push` takes `impl Into<SharedBuffer>`, as `give` does, so a call that converted with `.into()` no longer infers its type; drop the `.into()`, or name `SharedBuffer::from`. ([#17](https://github.com/base-rs/base-buffer/pull/17))
-
-**Changes**
-
-- Release step 3's buffers: every storage kind behind one owner and counted inline, pools handing out OwnedBuffer, and a simpler interface, with the record of step 3's rounds on hana. ([#17](https://github.com/base-rs/base-buffer/pull/17))
-- Record step 3's targets as the user decided them, with the waker fix counted rather than timed and target 3's accepted miss. ([#16](https://github.com/base-rs/base-buffer/pull/16))
 
 <!-- bake-readme:releases:end -->
 
