@@ -191,6 +191,16 @@ fn kept_data_shares_its_storage_by_size_and_class() {
     let address = large.as_ptr();
     assert_eq!(large.clone().keep().as_ptr(), address);
     assert_ne!(large.range(..64).keep().as_ptr(), address);
+    // Any piece of at least 512 bytes of storage of at most 64 KiB, and of
+    // larger storage only at least about half of it.
+    let storage = filled(0, &[3; 64 << 10]).share();
+    let address = storage.as_ptr();
+    assert_eq!(storage.range(..512).keep().as_ptr(), address);
+    assert_ne!(storage.range(..511).keep().as_ptr(), address);
+    let storage = filled(0, &[4; (64 << 10) + 4096]).share();
+    let address = storage.as_ptr();
+    assert_ne!(storage.range(..512).keep().as_ptr(), address);
+    assert_eq!(storage.range(..34 << 10).keep().as_ptr(), address);
     // A pool's slot, by size while the pool has a slot free, and copied when
     // it has none.
     let pool = SlotPool::new(2, 64).unwrap();

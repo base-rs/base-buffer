@@ -201,6 +201,80 @@ fn a_piece_of_a_given_vector_is_taken_without_a_copy() {
     assert_eq!(piece.as_ptr(), given.as_ptr());
 }
 
+// What `shared_size` promises: at 0, the own storage holds the whole data,
+// and `own_mut` gives it in place; otherwise it counts within the data.
+fn check_shared_size(list: &mut BufferList) {
+    let shared = list.shared_size();
+    assert!(shared <= list.len());
+    if shared != 0 {
+        assert!(list.segments().len() != 0);
+        return;
+    }
+    assert!(list.segments().len() <= 1);
+    // One segment at most, copied whole: Miri runs a copy byte by byte far
+    // more slowly.
+    let data = list.segments().next().unwrap_or_default().to_vec();
+    let at = list.front().map(<[u8]>::as_ptr);
+    let own = list.own_mut();
+    assert_eq!(own.data(), &data[..]);
+    if let Some(at) = at {
+        assert_eq!(own.data().as_ptr(), at);
+    }
+    assert_eq!(list.shared_size(), 0);
+}
+
+#[test]
+fn a_list_with_no_shared_size_gives_its_own_data_in_place() {
+    // Own data before and between shared segments, the segments then
+    // consumed every way there is: once none is left, the own storage holds
+    // the data where it was written.
+    let large = SharedBuffer::from(vec![7; 4096]);
+    let ways: [fn(&mut BufferList); 4] = [
+        |list| list.advance(list.len() - 4),
+        |list| {
+            while list.shared_size() != 0 {
+                list.take_front(usize::MAX);
+            }
+        },
+        |list| {
+            let length = list.len();
+            list.truncate(length - 4096 - 3);
+        },
+        |list| {
+            let mut to = BufferList::new();
+            while list.shared_size() != 0 {
+                to.append_from(list, 1000);
+            }
+        },
+    ];
+    for (way, consume) in ways.iter().enumerate() {
+        let mut list = BufferList::new();
+        list.extend(b"head");
+        list.give(large.clone());
+        if way == 2 {
+            // Truncating takes the back: own data after the last segment.
+            list.clear();
+            list.extend(b"head");
+            list.give(large.clone());
+            list.extend(b"mid");
+        } else {
+            list.extend(b"mid");
+            list.give(large.clone());
+            list.extend(b"tail");
+        }
+        assert_eq!(list.shared_size(), 4096 * if way == 2 { 1 } else { 2 });
+        consume(&mut list);
+        assert_eq!(list.shared_size(), 0, "way {way}");
+        check_shared_size(&mut list);
+    }
+    // Own data alone, never shared, is the same.
+    let mut list = BufferList::new();
+    list.extend(&[1; 100]);
+    check_shared_size(&mut list);
+    list.advance(100);
+    check_shared_size(&mut list);
+}
+
 fn segments(list: &BufferList) -> Vec<Vec<u8>> {
     list.segments().map(<[u8]>::to_vec).collect()
 }
@@ -537,6 +611,7 @@ fn every_way_of_adding_and_consuming_keeps_the_order() {
                 }
             }
             assert_eq!(list.len(), model.len());
+            check_shared_size(&mut list);
             // Every segment is found by its index as the walk finds it.
             let walked: Vec<&[u8]> = list.segments().collect();
             assert_eq!(list.buffer_count(), walked.len());
@@ -668,16 +743,23 @@ fn appending_from_a_list_shares_or_copies_own_data_as_taking_would() {
     to.extend(b"header");
     assert_eq!(to.append_from(&mut from, usize::MAX), 4096);
     assert_eq!(to.segments().nth(1).unwrap().as_ptr(), address);
-    // A small part of a large storage: copied into the own storage, after
-    // the header, rather than into a block of its own.
+    // A small part of a large storage: shared too, while nothing holds
+    // storage the list moved off.
     let mut from = BufferList::new();
     from.extend(&[4; 60_000]);
+    let address = from.front().unwrap().as_ptr();
     let mut to = BufferList::new();
     to.extend(b"header");
     assert_eq!(to.append_from(&mut from, 2000), 2000);
+    assert_eq!(to.segments().nth(1).unwrap().as_ptr(), address);
+    // Below the floor: copied into the own storage, after the header, rather
+    // than into a block of its own.
+    let mut to = BufferList::new();
+    to.extend(b"header");
+    assert_eq!(to.append_from(&mut from, 500), 500);
     assert_eq!(to.segments().len(), 1);
     assert_eq!(&to.front().unwrap()[..6], b"header");
-    assert_eq!(from.len(), 58_000);
+    assert_eq!(from.len(), 57_500);
     // Own data small enough to give is copied.
     from.clear();
     from.extend(b"small");
@@ -748,10 +830,102 @@ fn appending_from_random_lists_keeps_both_whole() {
                 models[which].extend(moved);
             }
         }
-        for (list, model) in lists.iter().zip(&models) {
+        for (list, model) in lists.iter_mut().zip(&models) {
+            check_shared_size(list);
             assert_eq!(list.len(), model.len());
             assert_eq!(&bytes(list), model);
             assert!(list.segments().all(|segment| !segment.is_empty()));
         }
     }
+}
+
+// Bytes whose owner panics as it is dropped, as an owner's own code may.
+struct Panicking(Vec<u8>);
+
+impl AsRef<[u8]> for Panicking {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Panicking {
+    fn drop(&mut self) {
+        panic!("an owner's drop");
+    }
+}
+
+fn panicking(byte: u8) -> SharedBuffer {
+    SharedBuffer::from_owner(std::sync::Arc::new(Panicking(vec![byte; 4096])))
+}
+
+fn segment(byte: u8) -> SharedBuffer {
+    SharedBuffer::from(vec![byte; 4096])
+}
+
+// The list holds `data`, its segments and its buffers agreeing on it.
+fn assert_holds(list: &BufferList, data: &[u8]) {
+    let segments: Vec<&[u8]> = list.segments().collect();
+    assert_eq!(segments.concat(), data);
+    assert_eq!(list.len(), data.len());
+    assert_eq!(list.buffer_count(), segments.len());
+    for (index, segment) in segments.iter().enumerate() {
+        assert_eq!(list.buffer(index), *segment);
+    }
+}
+
+#[test]
+fn a_segment_whose_drop_panics_leaves_the_list_whole() {
+    let (a, b, c) = (vec![1; 4096], vec![2; 4096], vec![3; 4096]);
+    // Advancing past the first segment: the next takes its place first.
+    let mut list = BufferList::new();
+    list.push(panicking(1));
+    list.extend(b"between");
+    list.push(segment(2));
+    list.extend(b"tail");
+    assert!(catch_unwind(AssertUnwindSafe(|| list.advance(4096))).is_err());
+    assert_holds(&list, &[&b"between"[..], &b, b"tail"].concat());
+    list.push(segment(3));
+    assert_holds(&list, &[&b"between"[..], &b, b"tail", &c].concat());
+    // Clearing, dropping a later segment: the shared data is gone, and the
+    // own data is left as the list's.
+    let mut list = BufferList::new();
+    list.extend(b"aa");
+    list.push(segment(1));
+    list.extend(b"bb");
+    list.push(panicking(2));
+    list.extend(b"cc");
+    assert!(catch_unwind(AssertUnwindSafe(|| list.clear())).is_err());
+    assert_holds(&list, b"aabbcc");
+    list.push(segment(3));
+    list.extend(b"xyz");
+    assert_holds(&list, &[&b"aabbcc"[..], &c, b"xyz"].concat());
+    list.clear();
+    assert_holds(&list, b"");
+    // Clearing, dropping the first segment: the later ones are forgotten
+    // as the panic unwinds.
+    let mut list = BufferList::new();
+    list.extend(b"aa");
+    list.push(panicking(1));
+    list.extend(b"bb");
+    list.push(segment(2));
+    list.extend(b"cc");
+    assert!(catch_unwind(AssertUnwindSafe(|| list.clear())).is_err());
+    assert_holds(&list, b"aabbcc");
+    list.push(segment(3));
+    assert_holds(&list, &[&b"aabbcc"[..], &c].concat());
+    // Truncating, dropping the last segment, and then the first.
+    let mut list = BufferList::new();
+    list.extend(b"aa");
+    list.push(segment(1));
+    list.extend(b"bb");
+    list.push(panicking(2));
+    list.extend(b"cc");
+    assert!(catch_unwind(AssertUnwindSafe(|| list.truncate(2 + 4096 + 1))).is_err());
+    assert_holds(&list, &[&b"aa"[..], &a, b"b"].concat());
+    let mut list = BufferList::new();
+    list.extend(b"aa");
+    list.push(panicking(1));
+    list.extend(b"bb");
+    assert!(catch_unwind(AssertUnwindSafe(|| list.truncate(1))).is_err());
+    assert_holds(&list, b"a");
 }

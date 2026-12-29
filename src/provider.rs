@@ -24,6 +24,13 @@ pub trait Provider {
     /// `reservation().headroom` bytes of headroom, with room for the payload
     /// and `reservation().tailroom` after it, or `None` when the provider has none
     /// free or none so large.
+    ///
+    /// A piece of a segment kept beyond its reader's use, as
+    /// [`SharedBuffer::keep`](crate::SharedBuffer::keep) and
+    /// [`StreamBuffer::take_front`](crate::StreamBuffer::take_front) keep one,
+    /// is judged by the segment's window: a provider that hands out windows
+    /// of a larger allocation should know that a kept piece may keep all of
+    /// that allocation alive, not only its window.
     fn allocate(&self, payload: usize) -> Option<OwnedBuffer>;
 
     /// The pool whose slots the provider hands out, if it is one, so that a

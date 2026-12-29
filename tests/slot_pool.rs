@@ -466,3 +466,54 @@ fn random_splits_keep_every_piece_intact() {
         assert!(pool.try_acquire().is_some());
     }
 }
+
+#[test]
+fn a_small_piece_of_a_slot_is_judged_by_the_slab_it_keeps_alive() {
+    // Slots of 4 KiB, under the 64 KiB that any piece of at least 512 bytes
+    // may keep, but twenty of them, a slab over it: a piece kept holds the
+    // slab once the pool is gone, so a 1 KiB piece of a slot is copied,
+    // kept from a shared slot or taken from a stream buffer's. In a slab of
+    // at most 64 KiB, it is shared, as any piece of storage that small is.
+    for (count, shared) in [(20, false), (8, true)] {
+        let pool = SlotPool::new(count, 4096).unwrap();
+        let slot = pool.try_acquire().unwrap().share();
+        let piece = slot.range(0..1024).keep();
+        assert_eq!(
+            piece.as_ptr() == slot.as_ptr(),
+            shared,
+            "{count} slots, kept"
+        );
+        let mut input = base_buffer::StreamBuffer::with_read_size(4096).with_provider(pool.clone());
+        input.spare_up_to(4096).fill(7);
+        input.filled(4096);
+        let data = input.data().as_ptr();
+        let piece = input.take_front(1024);
+        assert_eq!(piece.as_ptr() == data, shared, "{count} slots, taken");
+        assert_eq!(&piece[..], &[7; 1024][..]);
+        drop((piece, input));
+        // Fenced to keep, at least half the read size, so that only the slab
+        // decides; half of the slot is fenced whatever the slab's size, as
+        // 0.5.2 shared it.
+        let mut input = base_buffer::StreamBuffer::with_read_size(1024).with_provider(pool.clone());
+        input.reserve(4096);
+        input.spare_up_to(4096).fill(8);
+        input.filled(4096);
+        assert_eq!(input.capacity(), 4096);
+        assert_eq!(input.fence(0..1024), shared, "{count} slots, fenced");
+        assert!(input.fence(0..2048));
+    }
+    // The limit a stream buffer judges a slab by is four times its read size
+    // when that is more than 64 KiB: a slab of 80 KiB is within it for a
+    // read size of 32 KiB, so a 1 KiB piece is taken shared, but a piece kept
+    // again, with no read size to count, is copied.
+    let pool = SlotPool::new(20, 4096).unwrap();
+    let mut input = base_buffer::StreamBuffer::with_read_size(32 << 10).with_provider(pool.clone());
+    input.spare_up_to(4096).fill(9);
+    input.filled(4096);
+    assert_eq!(input.capacity(), 4096);
+    let data = input.data().as_ptr();
+    let piece = input.take_front(1024);
+    assert_eq!(piece.as_ptr(), data);
+    assert_eq!(&piece[..], &[9; 1024][..]);
+    assert_ne!(piece.keep().as_ptr(), data);
+}

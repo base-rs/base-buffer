@@ -9,7 +9,7 @@ use crate::{
     storage::Owner,
     vector::Vector,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     fmt,
     panic::{RefUnwindSafe, UnwindSafe},
@@ -17,10 +17,34 @@ use core::{
 };
 
 // Own data taken with `take_front` is shared only when the piece is at least
-// this long, and at least half of its storage, so that a shared piece keeps
-// alive at most about twice its own length; shorter pieces are copied, which
-// costs little. Set by measurement; see design/buffers.md.
-const SHARE_FLOOR: usize = 512;
+// this long; shorter pieces are copied, which costs little. Set by
+// measurement; see design/buffers.md.
+pub(crate) const SHARE_FLOOR: usize = 512;
+
+// A piece of at least `SHARE_FLOOR` bytes is shared whatever part of the
+// storage it is while the heap storage the buffer moved off, or released,
+// because pieces it shared that way still held it, is less than this many
+// times its read size; past that, only a piece of at least about half of its
+// storage is, so that what kept pieces hold alive stays bounded. Set by
+// measurement; see design/buffers.md.
+const HELD_READS: usize = 4;
+
+// Pieces are shared freely only from storage of at most this, or of
+// `HELD_READS` reads if more, so that a piece kept pins at most this or twice
+// its length, however long it outlives the buffer.
+const FREE_CEILING: usize = 64 << 10;
+
+// At most this many pieces of storage moved off while held are tracked; once
+// one more would be, the buffer shares only pieces of at least about half of
+// their storage for the rest of its life, since what it did not track may
+// stay held, and the count over them stays short.
+const HELD_TRACKED: usize = 16;
+
+// Besides, at most this many pieces of heap storage the buffer moved off
+// while pieces of at least half of it held it are kept, to reuse once they
+// let go, as a message kept whole and written out lets go of its storage:
+// so that the buffer then neither allocates nor zeroes storage again.
+const REUSED: usize = 2;
 
 // Storage grown past twice what the buffer keeps, its read size or the room
 // reserved, is kept when the data empties while it keeps being needed, and
@@ -39,6 +63,25 @@ pub(crate) const KEPT_LIMIT: usize = 4 << 20;
 #[cfg(test)]
 pub(crate) const KEPT_LIMIT: usize = 64 << 10;
 
+// Unit tests fail the allocations `move_off` makes, to show that the buffer
+// keeps its invariants and its bound across them: the `n`th allocation from
+// now fails when set to `n`, and none when 0. The record's allocation then
+// panics, as a failed allocation does without `std`, and an entry's room is
+// refused, as `try_reserve` refuses it.
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_AT: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn fails() -> bool {
+    let at = FAIL_AT.get();
+    if at != 0 {
+        FAIL_AT.set(at - 1);
+    }
+    at == 1
+}
+
 /// A reusable buffer for the data of a sequential byte source, which its
 /// owner keeps across reads: one contiguous region of storage with a cursor,
 /// data from the front of the cursor to its back, and spare room after it.
@@ -49,9 +92,16 @@ pub(crate) const KEPT_LIMIT: usize = 64 << 10;
 /// [`data_mut`](Self::data_mut), and [`advance`](Self::advance)s past what it
 /// used. Data that must outlive the buffer's next use leaves it with
 /// [`take_front`](Self::take_front), as [`SharedBuffer`]: shared without a copy
-/// when the piece is large, and at least about half of the storage, and
-/// copied otherwise, so that a piece kept long keeps at most about twice its
-/// length of storage alive. A completion-based read borrows the spare room as
+/// when the piece is at least 512 bytes, and copied otherwise, while what
+/// kept pieces hold alive is bounded: whatever part of the storage it is
+/// when the storage, a heap block or an adopted vector, or a pool's slot
+/// whose whole slab is, is at most 64 KiB or four times the read size,
+/// whichever is more, and storage moved off because such pieces held it is
+/// under four times the read size; otherwise, as from a provider's other
+/// windows, only when it is at least about half of the storage, so that it
+/// keeps at most about twice its length alive, or, from a pool's slot, the
+/// slot's slab once the pool is gone: for pools, the bound holds per slab. A
+/// completion-based read borrows the spare room as
 /// an [`OwnedBuffer`] with [`lend`](Self::lend), and the bytes it read join
 /// the data with [`restore`](Self::restore).
 ///
@@ -125,11 +175,88 @@ pub struct StreamBuffer {
     // Emptyings in a row that found no data past twice the size the buffer
     // keeps, while its storage is larger than that.
     idle: u8,
+    // Whether the storage was needed at the latest emptying, or was grown
+    // or taken since: storage a move gives up is kept to reuse only then, or
+    // when it is small, so that storage grown for messages no longer coming
+    // is freed, as shrinking would free it. Only `shrinks` clears it; room
+    // made in place within the storage leaves it as it is, and so does
+    // lowering the read size or ending a reservation, until the next
+    // emptying counts, as shrinking waits for emptyings too.
+    needed: bool,
     // Whether the storage is another buffer's lent room: only its window is
     // the buffer's to write, pieces of it are copied rather than shared, and
     // it is never lent on or resized.
     borrowed: bool,
+    // Whether a piece was shared from the storage whatever part of it it
+    // was: the storage is then tracked if it is moved off or released while
+    // held, and not otherwise, since pieces of at least half of it bound what
+    // they keep alive themselves.
+    shared_freely: bool,
     provider: Option<Source>,
+    // Heap storage the buffer moved off or released while pieces it shared
+    // whatever part of it they were still held it; allocated the first time.
+    moved: Option<Box<Moved>>,
+}
+
+// Whether anything else holds `storage`, when it is heap storage: a block or
+// an adopted vector.
+fn heap_held(storage: &OwnedBuffer) -> Option<bool> {
+    match &*storage.owner {
+        Owner::Block(block) => Some(!block.is_unique()),
+        Owner::Adopted(vector) => Some(!vector.is_unique()),
+        _ => None,
+    }
+}
+
+// Heap storage a stream buffer moved off or released while others held it:
+// counted, when pieces it shared freely held it; storage it moved off while
+// it was needed, or small, may also be reused, and storage it released never
+// is.
+struct Moved {
+    // Each piece of storage, held by others when last counted.
+    storage: Vec<Tracked>,
+    // The bytes of the storage others held when last counted.
+    held: usize,
+    // Whether storage was moved off held without being tracked, since
+    // `HELD_TRACKED` pieces were; never cleared, since it may stay held.
+    untracked: bool,
+    // Emptyings since the storage was last counted.
+    idle: u8,
+    // Whether the buffer moved off or released storage it tracks since it
+    // was last counted: the count at an emptying keeps free blocks to reuse
+    // only then, so that they are freed within `SHRINK_AFTER` emptyings that
+    // neither move nor release.
+    moving: bool,
+    // Whether a piece of at least `SHARE_FLOOR` bytes is shared whatever part
+    // of the storage it is: less than `HELD_READS` reads of storage are held,
+    // all of it tracked. Decided again as the count and the room offered
+    // change, so that the readers asking for each message pay a load or two.
+    freely: bool,
+}
+
+// Storage a stream buffer moved off or released while others held it.
+struct Tracked {
+    storage: OwnedBuffer,
+    // How many of its bytes are initialized, so that a block reused once
+    // they let go is not zeroed again.
+    initialized: usize,
+    // Whether pieces were shared from it freely, counting it in the bound;
+    // otherwise it is kept only to reuse.
+    counted: bool,
+    // Whether a move may reuse it once nothing holds it: storage moved off
+    // while needed at the latest emptying, or grown or taken since, or
+    // within twice the room a read is offered; never storage released, nor
+    // storage moved off once no longer needed, both given up for being too
+    // large or no longer needed.
+    reusable: bool,
+}
+
+// Whether storage given up may be kept to reuse: a whole heap block, which a
+// move takes as it is, within the limit on what is kept.
+fn reusable(storage: &OwnedBuffer) -> bool {
+    matches!(&*storage.owner, Owner::Block(block)
+        if storage.address.0 == block.bytes().0 && storage.length == block.capacity())
+        && storage.length <= KEPT_LIMIT
 }
 
 // Where a buffer given a provider takes its storage from.
@@ -177,8 +304,11 @@ impl StreamBuffer {
             front: 0,
             lent: 0,
             idle: 0,
+            needed: true,
             borrowed: false,
+            shared_freely: false,
             provider: None,
+            moved: None,
         }
     }
 
@@ -218,6 +348,9 @@ impl StreamBuffer {
     pub fn set_read_size(&mut self, read_size: usize) {
         assert!(read_size > 0, "a read size of 0");
         self.read_size = read_size;
+        if self.moved.is_some() {
+            self.count_freely();
+        }
     }
 
     /// The length of the data.
@@ -396,7 +529,7 @@ impl StreamBuffer {
         self.offered = self.tail;
         let length = bytes.len();
         if self.end - self.tail < length {
-            self.make_room(length);
+            self.make_room_to_copy(length);
         }
         // SAFETY: there is room for the bytes after the data, which nothing
         // shares or borrows, and `bytes` cannot be in that room while the
@@ -443,6 +576,7 @@ impl StreamBuffer {
         self.offered = length;
         self.initialized = length;
         self.idle = 0;
+        self.needed = true;
     }
 
     /// Reserve contiguous room for `room` bytes after the data, for a message
@@ -461,12 +595,18 @@ impl StreamBuffer {
     }
 
     /// Take up to `n` bytes from the front of the data, to keep beyond the
-    /// buffer's next use. The piece is shared without a copy when it is large
-    /// and at least about half of the storage, so that it keeps alive at
-    /// most about twice its length, and, from a pool's slot, while the pool
-    /// has a slot free, so that keeping it starves no acquirer; it is copied
-    /// into a heap block of its own otherwise. Empty when there is no data or
-    /// `n` is 0.
+    /// buffer's next use. The piece is shared without a copy when it is at
+    /// least 512 bytes and, from a pool's slot, while the pool has a slot
+    /// free, so that keeping it starves no acquirer. It is shared whatever
+    /// part of the storage it is when the storage, a heap block or an adopted
+    /// vector, or a pool's slot whose whole slab is, but not a provider's
+    /// other windows, is at most 64 KiB or four times the read size,
+    /// whichever is more, and the heap storage the buffer moved off because
+    /// such pieces held it is under four times the read size; otherwise only
+    /// when it is at least about half of the storage, so that it keeps alive
+    /// at most about twice its length, or, from a pool's slot, the slot's
+    /// slab once the pool is gone. Any other piece is copied into a heap
+    /// block of its own. Empty when there is no data or `n` is 0.
     #[inline(always)]
     pub fn take_front(&mut self, n: usize) -> SharedBuffer {
         self.offered = self.tail;
@@ -474,7 +614,10 @@ impl StreamBuffer {
         if n == 0 {
             return SharedBuffer::default();
         }
-        let piece = if self.shares_front(n) {
+        let piece = if n >= SHARE_FLOOR
+            && self.shares(n)
+            && (bounded(n, self.capacity()) || self.share_freely())
+        {
             self.share_front(n)
         } else {
             SharedBuffer::copy(&self.data()[..n])
@@ -490,19 +633,88 @@ impl StreamBuffer {
     // rather than copying it.
     #[inline]
     pub(crate) fn shares_front(&self, n: usize) -> bool {
-        n >= SHARE_FLOOR && bounded(n, self.capacity()) && self.shares()
+        n >= SHARE_FLOOR && (bounded(n, self.capacity()) || self.shares_freely()) && self.shares(n)
     }
 
-    // Whether pieces of the storage may be shared, kept beyond the buffer's
-    // next use: never a loan's, and a pool's slot only while the pool has a
-    // slot free.
+    // Whether this piece is shared freely, as `shares_freely` decides,
+    // noting that it was, so that the storage is tracked if the piece still
+    // holds it when the buffer gives it up.
     #[inline]
-    fn shares(&self) -> bool {
+    fn share_freely(&mut self) -> bool {
+        let freely = self.shares_freely();
+        self.shared_freely |= freely;
+        freely
+    }
+
+    // Whether pieces of the storage are shared whatever part of it they are:
+    // while `freely` holds, of storage the buffer tracks, a heap block that is
+    // all of its window or an adopted vector, or of a pool's slot, which its
+    // pool bounds. Not of a provider's other windows, two of which may be of
+    // one block, so that neither is ever free while the other is tracked.
+    #[inline]
+    fn shares_freely(&self) -> bool {
+        self.counts_free()
+            && self.storage.length <= self.free_ceiling()
+            && match &*self.storage.owner {
+                Owner::Block(block) => {
+                    self.storage.address.0 == block.bytes().0
+                        && self.storage.length == block.capacity()
+                }
+                owner => matches!(owner, Owner::Adopted(_) | Owner::Pool(_)),
+            }
+    }
+
+    // The largest storage whose pieces are shared whatever part of it they
+    // are.
+    #[inline]
+    fn free_ceiling(&self) -> usize {
+        FREE_CEILING.max(self.read_size.saturating_mul(HELD_READS))
+    }
+
+    // Whether the storage moved off held, all of it tracked, is under
+    // `HELD_READS` reads. No allocation and one load for a buffer that never
+    // moved off held storage.
+    #[inline]
+    fn counts_free(&self) -> bool {
+        self.moved.as_deref().is_none_or(|moved| moved.freely)
+    }
+
+    // Decide `freely` again, after the count or the room offered changed.
+    fn count_freely(&mut self) {
+        let limit = self.held_limit();
+        if let Some(moved) = self.moved.as_deref_mut() {
+            moved.freely = !moved.untracked && moved.held < limit;
+        }
+    }
+
+    // The heap storage moved off held, in bytes, under which pieces are
+    // shared whatever part of the storage they are: of the read size, not a
+    // reservation, which may be large only for a while.
+    #[inline]
+    fn held_limit(&self) -> usize {
+        self.read_size.saturating_mul(HELD_READS)
+    }
+
+    // Whether a piece of `n` bytes of the storage may be shared, kept beyond
+    // the buffer's next use: never a loan's, and a pool's slot only while the
+    // pool has a slot free, and then a piece of at least about half of the
+    // slot, as 0.5.2 shared it, or any, as of other storage, while the slot's
+    // slab, which the piece keeps alive once the pool is gone, is no larger
+    // than storage shared freely may be. Judged by the slot alone, a 4 KiB
+    // piece of a 32 KiB slot kept a 576 KiB slab, and HTTP/2's receive kept
+    // 74% more memory than 0.5.2 keeping 4 KiB payloads.
+    #[inline]
+    fn shares(&self, n: usize) -> bool {
         if self.borrowed {
             return false;
         }
         match &*self.storage.owner {
-            Owner::Pool(slot) => slot.keeps(),
+            Owner::Pool(slot) => {
+                slot.keeps() && {
+                    let allocation = slot.allocation();
+                    bounded(n, slot.capacity()) || allocation <= self.free_ceiling()
+                }
+            }
             _ => true,
         }
     }
@@ -535,6 +747,8 @@ impl StreamBuffer {
         self.offered = self.tail;
         self.head = self.tail;
         self.reserved = 0;
+        // Clearing counts as an emptying, and storage given back counts what
+        // the buffer tracked again.
         match *self.storage.owner {
             Owner::Pool(_) if !self.borrowed => self.release(),
             Owner::Block(_) | Owner::Adopted(_)
@@ -545,17 +759,22 @@ impl StreamBuffer {
             }
             _ => self.emptied(),
         }
+        if self.moved.is_some() {
+            self.cleared_moved();
+        }
     }
 
     /// Lend at most `limit` bytes of spare room, of the read size or the room
-    /// reserved, as [`spare_up_to`](Self::spare_up_to) offers it, as an
+    /// reserved, as [`spare_up_to`](Self::spare_up_to) offers it, or the room
+    /// there is when it holds what is reserved and the storage is more than
+    /// twice the read size, as an
     /// [`OwnedBuffer`] whose window is the room, for a completion-based read
     /// to fill; give it back with [`restore`](Self::restore). The buffer
     /// writes after its data again once the loan is restored; until then,
     /// writing moves its data to other storage. An empty loan holds no
     /// storage.
     pub fn lend(&mut self, limit: usize) -> OwnedBuffer {
-        let size = self.offer(limit);
+        let mut size = self.offer(limit);
         if size != 0 && self.borrowed {
             // A loan is not lent on: the data moves to storage of its own.
             let length = self.len();
@@ -565,7 +784,7 @@ impl StreamBuffer {
             return OwnedBuffer::new();
         }
         if self.end - self.tail < size {
-            self.make_room(size);
+            size = self.make_room_to_lend(size);
         }
         self.initialize(self.tail + size);
         // SAFETY: `tail` is within the storage.
@@ -660,6 +879,8 @@ impl StreamBuffer {
             };
         if reclaimed {
             self.split = 0;
+            // Nothing else holds the storage: no piece shared freely does.
+            self.shared_freely = false;
             self.end = self.capacity();
             if self.head == self.tail {
                 self.head = 0;
@@ -680,6 +901,12 @@ impl StreamBuffer {
     // nothing was shared, not lent. The rest is out of line.
     #[inline]
     fn emptied(&mut self) {
+        if let Some(moved) = self.moved.as_deref_mut() {
+            moved.idle = moved.idle.saturating_add(1);
+            if moved.idle >= SHRINK_AFTER {
+                self.emptied_moved();
+            }
+        }
         if self.split == 0 {
             let capacity = self.capacity();
             let front = self.end == capacity
@@ -697,6 +924,193 @@ impl StreamBuffer {
             }
         }
         self.emptied_slowly();
+    }
+
+    // As the data empties for the `SHRINK_AFTER`th time since storage moved
+    // off held was last counted: count it, so that storage pieces let go of
+    // is freed, and pieces shared freely again once under the limit, though
+    // the buffer moves no more; but keep free blocks to reuse if it moved
+    // off or released storage since the last count, for the next move to take, as a sender whose
+    // writer has sent the frames of its previous block by the time its data
+    // empties moves off its next one: freeing them there cost HTTP/2's
+    // output an allocation and a zeroing of 70,008 bytes for each move.
+    #[cold]
+    fn emptied_moved(&mut self) {
+        self.sweep_keeping(None, true);
+    }
+
+    // Count the storage moved off that others still hold, and free the rest;
+    // free the record once it holds nothing. Take the first freed block of at
+    // least `size` bytes instead, to reuse, with how much of it is
+    // initialized. Called only with a record.
+    fn sweep(&mut self, size: Option<usize>) -> Option<(OwnedBuffer, usize)> {
+        self.sweep_keeping(size, false)
+    }
+
+    // As `sweep`, keeping, with `keep`, the free blocks that may be reused,
+    // at most `REUSED`, uncounted, rather than freeing them: any such block
+    // while the buffer moved off or released storage since the last count,
+    // and one no larger than its storage while that storage is grown and
+    // still needed, so that a sender whose backlogs come and go keeps the
+    // block it moves to at the next backlog until a count finds its storage
+    // no longer needed (storage that never shrinks, a pool's slot or adopted
+    // vectors, keeps it while in use), as HTTP/2's output allocated a
+    // 70,008-byte block for each backlog after writes its writer kept up
+    // with had freed it.
+    fn sweep_keeping(&mut self, size: Option<usize>, keep: bool) -> Option<(OwnedBuffer, usize)> {
+        let capacity = self.capacity();
+        let grown =
+            keep && self.needed && capacity > self.read_size.max(self.reserved).saturating_mul(2);
+        let Some(moved) = self.moved.as_deref_mut() else {
+            unreachable!("swept with a record");
+        };
+        let moving = keep && core::mem::take(&mut moved.moving);
+        let mut reused = None;
+        let mut held = 0;
+        let mut index = 0;
+        while index < moved.storage.len() {
+            let tracked = &moved.storage[index];
+            let buffer = &tracked.storage;
+            // Only heap storage is tracked. Asking acquires every other
+            // holder's release of it, so the buffer may write it once nothing
+            // else holds it.
+            let free = heap_held(buffer) == Some(false);
+            let block = matches!(&*buffer.owner, Owner::Block(_));
+            if !free {
+                if tracked.counted {
+                    held += buffer.length;
+                }
+                index += 1;
+            } else if block
+                && tracked.reusable
+                && reused.is_none()
+                && size.is_some_and(|size| buffer.length >= size)
+            {
+                let tracked = moved.storage.swap_remove(index);
+                reused = Some((tracked.storage, tracked.initialized));
+            } else if (moving || (grown && buffer.length <= capacity))
+                && block
+                && tracked.reusable
+                && moved
+                    .storage
+                    .iter()
+                    .enumerate()
+                    .filter(|&(other, kept)| other != index && !kept.counted)
+                    .count()
+                    < REUSED
+            {
+                moved.storage[index].counted = false;
+                index += 1;
+            } else {
+                moved.storage.swap_remove(index);
+            }
+        }
+        moved.held = held;
+        moved.idle = 0;
+        // A move keeps the record for the storage it moves off next.
+        if moved.storage.is_empty() && !moved.untracked && size.is_none() {
+            self.moved = None;
+        }
+        self.count_freely();
+        reused
+    }
+
+    // Keep track of storage the buffer moves off or releases, with how much
+    // of it is initialized, while others hold it: counted in the bound when
+    // pieces were shared from it freely; storage it moves off while needed
+    // or small (`reuse`) may be reused once they let go, if a whole heap
+    // block within the limit on what is kept, and is kept for that alone,
+    // uncounted, at most `REUSED` such. Heap storage only, since a pool's
+    // slot is bounded by its pool, which keeping it here would starve; never
+    // a loan, which its lender keeps, and which is never given here:
+    // pieces are never shared freely from a loan, and a buffer lent to
+    // tracks what it held before it takes the loan.
+    //
+    // Called last, once the buffer is whole again over its new storage:
+    // it allocates, and dropping storage it does not track may run a pool
+    // waiter's waker, either of which may panic. Should allocating the
+    // record panic, storage pieces shared freely hold goes uncounted, once,
+    // and the next storage moved off is counted again: at most one storage
+    // of at most the ceiling escapes the bound for each such panic caught.
+    // An entry that cannot be added is not tracked, and the buffer stops
+    // sharing freely, as when the record is full.
+    #[cold]
+    fn move_off(&mut self, storage: OwnedBuffer, initialized: usize, reuse: bool) {
+        let counted = core::mem::take(&mut self.shared_freely);
+        if heap_held(&storage) != Some(true) {
+            return;
+        }
+        let kept = |moved: &Moved, counted: bool| {
+            moved
+                .storage
+                .iter()
+                .filter(|tracked| tracked.counted == counted)
+                .count()
+        };
+        if !counted
+            && (!reuse
+                || !reusable(&storage)
+                || self
+                    .moved
+                    .as_deref()
+                    .is_some_and(|moved| kept(moved, false) >= REUSED))
+        {
+            return;
+        }
+        // A full record is counted first, so that storage pieces let go of
+        // leaves room.
+        if counted
+            && self
+                .moved
+                .as_deref()
+                .is_some_and(|moved| kept(moved, true) >= HELD_TRACKED)
+        {
+            self.sweep(None);
+        }
+        #[cfg(test)]
+        if self.moved.is_none() {
+            assert!(!fails(), "allocation failed");
+        }
+        let moved = self.moved.get_or_insert_with(|| {
+            Box::new(Moved {
+                storage: Vec::new(),
+                held: 0,
+                untracked: false,
+                idle: 0,
+                moving: false,
+                freely: true,
+            })
+        });
+        moved.moving = true;
+        let full = counted && kept(moved, true) >= HELD_TRACKED;
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut room = !full && moved.storage.try_reserve(1).is_ok();
+        #[cfg(test)]
+        if !full {
+            room &= !fails();
+        }
+        if room {
+            if counted {
+                moved.held += storage.length;
+            }
+            moved.storage.push(Tracked {
+                reusable: reuse && reusable(&storage),
+                storage,
+                initialized,
+                counted,
+            });
+        } else {
+            // Storage kept only to reuse is just not kept.
+            moved.untracked |= counted;
+        }
+        self.count_freely();
+    }
+
+    // After `clear` empties the data: count what the buffer tracked, so that
+    // an owner clearing as it goes idle frees what pieces let go of.
+    #[cold]
+    fn cleared_moved(&mut self) {
+        self.sweep(None);
     }
 
     #[cold]
@@ -728,9 +1142,10 @@ impl StreamBuffer {
                 }
             }
         } else if shrink {
-            // Others hold heap storage too large to keep; they free it. A
-            // pool's slot never shrinks, and is kept, writing after what it
-            // shared.
+            // Others hold heap storage too large to keep; they free it. It
+            // is never kept to reuse, since it is given up for being too
+            // large or no longer needed. A pool's slot never shrinks, and is
+            // kept, writing after what it shared.
             self.release();
         }
         self.front = self.head;
@@ -746,6 +1161,7 @@ impl StreamBuffer {
         let twice = kept.saturating_mul(2);
         if !self.is_heap() || capacity <= twice {
             self.idle = 0;
+            self.needed = true;
             return false;
         }
         if capacity > KEPT_LIMIT.max(twice) {
@@ -754,8 +1170,10 @@ impl StreamBuffer {
         }
         if self.tail - self.front > twice {
             self.idle = 0;
+            self.needed = true;
             return false;
         }
+        self.needed = false;
         self.idle += 1;
         if self.idle < SHRINK_AFTER {
             return false;
@@ -768,7 +1186,12 @@ impl StreamBuffer {
     // forced inline, it added 1 to 4 instructions to each WebSocket fan-out
     // send (base-buffer's repository, design/results/step2-inlines-20261225).
     fn release(&mut self) {
-        self.storage = OwnedBuffer::new();
+        let storage = core::mem::take(&mut self.storage);
+        let initialized = self.initialized;
+        debug_assert!(
+            !self.shared_freely || !self.borrowed,
+            "a loan shared freely"
+        );
         self.borrowed = false;
         self.lent = 0;
         self.front = 0;
@@ -778,6 +1201,10 @@ impl StreamBuffer {
         self.offered = 0;
         self.split = 0;
         self.initialized = 0;
+        // Once the buffer is empty over no storage, as it may panic.
+        if self.shared_freely {
+            self.move_off(storage, initialized, false);
+        }
     }
 
     // Whether the storage is a heap block the buffer may resize: all of the
@@ -803,15 +1230,69 @@ impl StreamBuffer {
         !self.borrowed && matches!(*self.storage.owner, Owner::Block(_) | Owner::Adopted(_))
     }
 
+    // Make room to lend a read `size` bytes, or lend the room there is when
+    // it holds what is reserved and the storage grew past twice the read
+    // size: the rest of a message whose length the owner knows needs no
+    // more, and growing storage for the read size past it would double
+    // storage grown for that message, as a WebSocket message of 100,000
+    // bytes doubled its 100,016-byte block. Storage of at most twice the
+    // read size makes room for a whole read instead, as a reader given less may copy what it
+    // reads through its own buffer: HTTP/1 input read pipelined 1 KiB
+    // WebSocket messages through its own buffer and copied them, 39% more
+    // instructions a message, when loans covered only the reservation.
+    #[cold]
+    fn make_room_to_lend(&mut self, size: usize) -> usize {
+        let room = self.end - self.tail;
+        if room != 0
+            && self.reserved != 0
+            && room >= self.reserved
+            && self.capacity() > self.read_size.saturating_mul(2)
+        {
+            return room;
+        }
+        self.make_room(size);
+        size
+    }
+
+    // Make room for `room` bytes after the data, which are copied there at
+    // once, as `make_room` makes it, but for a buffer's first heap block,
+    // which is allocated without zeroing it: the copy writes it before
+    // anything reads it, and room after it is zeroed as a read is offered
+    // it, by the mark of what is initialized, as for a block grown in place.
+    // Only a buffer without a provider and with nothing moved off takes it,
+    // so that it allocates as `make_room` would but for the zeroing.
+    #[cold]
+    fn make_room_to_copy(&mut self, room: usize) {
+        // Static storage is never a loan.
+        debug_assert!(!self.borrowed || !matches!(*self.storage.owner, Owner::Static));
+        if !matches!(*self.storage.owner, Owner::Static)
+            || self.moved.is_some()
+            || self.provider.is_some()
+        {
+            self.make_room(room);
+            return;
+        }
+        let block = Block::allocate(room);
+        let (address, capacity) = (block.bytes(), block.capacity());
+        self.idle = 0;
+        self.hold_moved(0, 0, capacity);
+        // Nothing shares static storage, and dropping it runs nothing.
+        self.shared_freely = false;
+        self.storage = OwnedBuffer::from_parts(Owner::Block(block), address, capacity, 0, 0);
+    }
+
     // Make room for `room` bytes after the data: in place when nothing else
     // holds the storage, moving the data to its front and growing a heap
     // block as needed, or within a pool's slot after what it shared, moving
     // the data there, and in new storage otherwise, to which the data moves.
     #[cold]
     fn make_room(&mut self, room: usize) {
-        // Whether the storage was needed lately, before this need counts.
-        let needed = self.idle == 0;
-        // Storage that must make room is needed, whether or not it grows.
+        // Whether the storage was needed at the latest emptying, or grown or
+        // taken since: new storage takes the old storage's size only then,
+        // as storage moved off is kept to reuse only then or when small, so
+        // that room made in place, which restarts the count of emptyings that
+        // did not need the storage, makes a block nothing needs neither.
+        let needed = self.needed;
         self.idle = 0;
         if matches!(*self.storage.owner, Owner::Static) && !self.borrowed {
             // The first storage, with nothing to keep, move or take back,
@@ -874,6 +1355,7 @@ impl StreamBuffer {
                 self.storage.address = block.bytes();
                 self.storage.length = block.capacity();
                 self.end = self.storage.length;
+                self.needed = true;
             }
             return;
         }
@@ -932,15 +1414,22 @@ impl StreamBuffer {
     // otherwise.
     // A heap block holds `size` bytes.
     fn relocate(&mut self, length: usize, room: usize, size: usize) {
+        // A pool's slot, taken straight into the buffer's storage: what the
+        // pool hands out is held nowhere else, and initialized whole.
+        if let Some(Source::Pool(pool)) = &self.provider
+            && length + room <= pool.buffer_size()
+            && let Some(slot) = pool.try_acquire()
+        {
+            self.count_moved();
+            let capacity = slot.length;
+            self.move_to(slot, capacity, length);
+            return;
+        }
         let provided = match &self.provider {
-            None => None,
-            Some(Source::Pool(pool)) => (length + room <= pool.buffer_size())
-                .then(|| pool.try_acquire())
-                .flatten(),
-            // Sized as a block would be, or, from a provider bounded below
-            // that, just the data and the room; taken only when it holds
-            // them, since the provider's word is not trusted.
             Some(Source::Other(provider)) => provider
+                // Sized as a block would be, or, from a provider bounded
+                // below that, just the data and the room; taken only when
+                // it holds them, since the provider's word is not trusted.
                 .allocate(size.max(length + room))
                 .or_else(|| {
                     (size > length + room)
@@ -960,21 +1449,44 @@ impl StreamBuffer {
                     buffer.headroom = 0;
                     buffer
                 }),
+            _ => None,
         };
-        let (storage, initialized) = match provided {
-            Some(buffer) => {
-                let capacity = buffer.length;
-                (buffer, capacity)
-            }
-            None => {
-                let block = Block::allocate(size);
-                let (address, capacity) = (block.bytes(), block.capacity());
-                (
-                    OwnedBuffer::from_parts(Owner::Block(block), address, capacity, 0, 0),
-                    0,
-                )
-            }
-        };
+        if let Some(buffer) = provided {
+            self.count_moved();
+            let capacity = buffer.length;
+            self.move_to(buffer, capacity, length);
+            return;
+        }
+        // Storage moved off before is counted again; a heap block freed since
+        // is reused rather than allocating another.
+        if self.moved.is_some()
+            && let Some((storage, initialized)) = self.sweep(Some(size))
+        {
+            self.move_to(storage, initialized, length);
+            return;
+        }
+        // Zeroed, so that it is initialized without touching it: the
+        // allocator leaves pages it takes fresh from the system untouched
+        // until a read writes them.
+        let block = Block::allocate_zeroed(size);
+        let (address, capacity) = (block.bytes(), block.capacity());
+        let storage = OwnedBuffer::from_parts(Owner::Block(block), address, capacity, 0, 0);
+        self.move_to(storage, capacity, length);
+    }
+
+    // Count storage moved off before again, as a move does, when there is
+    // any.
+    #[inline(always)]
+    fn count_moved(&mut self) {
+        if self.moved.is_some() {
+            self.sweep(None);
+        }
+    }
+
+    // Move the data, `length` bytes, to the front of `storage`, of which
+    // `initialized` bytes are, as the buffer's storage, and give up the old.
+    #[inline(always)]
+    fn move_to(&mut self, storage: OwnedBuffer, initialized: usize, length: usize) {
         // SAFETY: the data is initialized and within the old storage, still
         // held; the new storage has room for it, and nothing else reaches
         // either range.
@@ -985,7 +1497,42 @@ impl StreamBuffer {
                 length,
             );
         }
+        if !self.borrowed && heap_held(&self.storage) == Some(true) {
+            self.move_to_moving_off(storage, initialized, length);
+            return;
+        }
+        // Storage nothing else holds, or a loan, its lender's, is only
+        // dropped, once the buffer is whole over the new storage, as
+        // dropping a pool's slot may run a waiter's waker, which may panic;
+        // the assignment stores the new storage even then, as `lend_to`
+        // relies on. Pieces shared freely are counted only in heap storage
+        // others hold, so none of the old storage's are.
+        self.hold_moved(initialized, length, storage.length);
+        self.shared_freely = false;
         self.storage = storage;
+    }
+
+    // `move_to` for heap storage others still hold, which the buffer moves
+    // off once it is whole over the new storage, as tracking it allocates,
+    // which may panic.
+    #[cold]
+    #[inline(never)]
+    fn move_to_moving_off(&mut self, storage: OwnedBuffer, initialized: usize, length: usize) {
+        let old = core::mem::replace(&mut self.storage, storage);
+        let old_initialized = self.initialized;
+        // Kept to reuse only if needed at the latest emptying, or grown or
+        // taken since, or small: within twice the room a read is offered.
+        let reuse =
+            self.needed || old.length <= self.read_size.max(self.reserved).saturating_mul(2);
+        self.hold_moved(initialized, length, self.storage.length);
+        self.move_off(old, old_initialized, reuse);
+    }
+
+    // The positions of a buffer whose `length` bytes of data moved to the
+    // front of new storage of `capacity` bytes, `initialized` of them.
+    #[inline(always)]
+    fn hold_moved(&mut self, initialized: usize, length: usize, capacity: usize) {
+        self.needed = true;
         self.borrowed = false;
         self.lent = 0;
         self.head = 0;
@@ -993,7 +1540,7 @@ impl StreamBuffer {
         self.tail = length;
         self.split = 0;
         self.initialized = initialized.max(length);
-        self.end = self.capacity();
+        self.end = capacity;
         self.offered = length;
     }
 }
@@ -1001,7 +1548,8 @@ impl StreamBuffer {
 impl StreamBuffer {
     /// Let [`share`](Self::share) share the data's bytes in `piece` without a
     /// copy, when they are large enough to share as
-    /// [`take_front`](Self::take_front) would share them, in storage that may
+    /// [`take_front`](Self::take_front) would share them, and, unless they
+    /// are at least half the storage, half the read size, in storage that may
     /// be kept: the buffer never writes the
     /// data before the piece's end again until nothing shares it, moving its
     /// data to other storage first should it need to. A reader that hands out
@@ -1022,31 +1570,46 @@ impl StreamBuffer {
             "fencing past the data"
         );
         let length = piece.end - piece.start;
-        // Decided here for most pieces: one shorter than half the room
-        // written is shorter than half the storage, and far from all of it.
-        if length < SHARE_FLOOR || length.saturating_mul(2) < self.end {
+        // Decided here for most pieces: one shorter than the floor, and one
+        // shorter than half the room written, which is shorter than half the
+        // storage, unless it is at least half the read size while the buffer
+        // shares freely: a shorter piece kept would hold a block it is a
+        // small part of, which copying it costs less than, as keeping 1 to 8
+        // KiB WebSocket messages showed, the buffer moving to a new block
+        // for nearly every one.
+        let twice = length.saturating_mul(2);
+        if length < SHARE_FLOOR
+            || (twice < self.end && (twice < self.read_size || !self.shares_freely()))
+        {
             return false;
         }
         self.fence_slowly(piece)
     }
 
     /// The length below which [`fence`](Self::fence) fences no piece of the
-    /// data as the storage is now: a reader keeps shorter pieces it finds by
-    /// copying them, without fencing them first. Storage it does not fence,
-    /// a loan's, or a pool's slot while its pool has none free, it fences no
-    /// piece of at all, however long; the floor is the same, so that it is told without
-    /// asking what the storage is, which a reader asking for every piece it
-    /// finds would pay for each.
+    /// data as the buffer is now: a reader keeps shorter pieces it finds by
+    /// copying them, without fencing them first. It is a bound, told from
+    /// the room the buffer may write and the read size without asking what the storage
+    /// is or what holds it, which a reader asking for every piece it finds
+    /// would pay for each: `fence` may still decline a longer piece, as it
+    /// does any piece of storage it does not fence, a loan's or a pool's slot
+    /// while its pool has none free, and a small part of the storage while
+    /// the buffer shares only pieces of about half of it.
     #[inline]
     pub fn fence_floor(&self) -> usize {
-        // As `fence` rejects a piece at once: no fenced piece is shorter,
-        // since the room written is never more than the storage.
-        SHARE_FLOOR.max(self.end.div_ceil(2))
+        // As `fence` declines a piece at once: no fenced piece is shorter
+        // than half the room written, nor, while the buffer shares freely,
+        // than half the read size, whichever is less.
+        SHARE_FLOOR.max(self.end.min(self.read_size).div_ceil(2))
     }
 
     #[inline]
     fn fence_slowly(&mut self, piece: core::ops::Range<usize>) -> bool {
-        if !bounded(piece.end - piece.start, self.capacity()) || !self.shares() {
+        let length = piece.end - piece.start;
+        if !self.shares(length)
+            || !(bounded(length, self.capacity())
+                || (length.saturating_mul(2) >= self.read_size && self.share_freely()))
+        {
             return false;
         }
         self.split = self.split.max(self.head + piece.end);
@@ -1062,8 +1625,8 @@ impl StreamBuffer {
     /// them. It borrows the buffer only shared, so whoever holds a slice of
     /// its data, and the buffer, keeps it. What it shares keeps the whole
     /// storage alive while it is shared, however short, so a reader shares
-    /// the pieces it fenced, which are at least half of the storage, and
-    /// copies others.
+    /// the pieces it fenced, which `fence` bounds as `take_front` bounds what
+    /// it shares, and copies others.
     #[inline]
     pub fn share(&self, bytes: &[u8]) -> Option<SharedBuffer> {
         let length = bytes.len();
@@ -1118,25 +1681,64 @@ impl StreamBuffer {
     /// ```
     #[inline]
     pub fn lend_to(&mut self, target: &mut StreamBuffer) {
-        // Never empty: the room lent is at least the read size.
+        // Never empty: the room lent is at least the read size, or the room
+        // there is when it holds what is reserved, which is not empty.
         let loan = self.lend(usize::MAX);
         let length = loan.length;
-        target.storage = loan;
-        target.borrowed = true;
-        target.lent = 0;
-        target.head = 0;
-        target.tail = 0;
-        target.end = length;
-        target.offered = 0;
-        target.split = 0;
-        target.initialized = length;
+        debug_assert!(
+            !target.shared_freely || !target.borrowed,
+            "a loan shared freely"
+        );
+        if target.shared_freely {
+            // Storage of the target's own that pieces it shared freely hold
+            // is tracked, as when it is released, once the target is whole
+            // over the loan: tracking it allocates, which may panic.
+            let storage = core::mem::replace(&mut target.storage, loan);
+            let initialized = target.initialized;
+            target.hold_loan(length);
+            target.move_off(storage, initialized, false);
+        } else {
+            // The target is whole over the loan before what it held is
+            // dropped, which for a pool slot may run a waiter's waker, which
+            // may panic. The assignment stores the loan even then: rustc
+            // lowers an assignment to an initialized place as a drop whose
+            // unwind edge still writes the new value (`Drop` with `replace`
+            // in drop elaboration, once `DropAndReplace`), so that the place
+            // stays initialized for its own later drop. Leaving the dropped
+            // value there would make any assignment to a field unsound, so
+            // safe Rust relies on it; a test runs it under Miri, which
+            // interprets that lowering.
+            target.hold_loan(length);
+            target.storage = loan;
+        }
         target.read_size = length;
         target.reserved = 0;
-        target.front = 0;
+        // What the target tracked stays tracked; the limit follows the loan's
+        // read size from the next count, which moving off the loan makes,
+        // since a borrowed buffer shares nothing. Leaving the loan by
+        // adopting a vector counts nothing, so the vector may be shared
+        // freely by the earlier limit until the storage given up next is
+        // counted: one storage of at most the ceiling, as the last storage
+        // tracked may be.
         target.idle = 0;
         if target.provider.is_some() {
             target.provider = None;
         }
+    }
+
+    // The positions of a buffer whose storage is now a loan of `length`
+    // bytes, empty, offering reads all of it.
+    #[inline(always)]
+    fn hold_loan(&mut self, length: usize) {
+        self.borrowed = true;
+        self.lent = 0;
+        self.head = 0;
+        self.tail = 0;
+        self.end = length;
+        self.offered = 0;
+        self.split = 0;
+        self.initialized = length;
+        self.front = 0;
     }
 
     /// Take back the loan [`lend_to`](Self::lend_to) gave `target` and add
@@ -1189,11 +1791,11 @@ impl From<Vec<u8>> for StreamBuffer {
 
 // A buffer keeps its invariants across a panic: its methods check what they
 // are given before changing anything, a block that cannot grow is left whole,
-// and a reader's closure that panics leaves nothing marked filled. A pool
-// slot's bytes are cells only so that slots can be written separately, and
-// the pool changes a slot's ownership in single atomic operations, so nothing
-// a panic interrupts is observable afterwards. The automatic traits are lost
-// only through those cells.
+// a reader's closure that panics leaves nothing marked filled, and storage it
+// gives up is tracked, which allocates, or dropped, which may run a pool
+// waiter's waker, only once the buffer is whole over what replaces it. The
+// automatic traits are lost only through trait objects it may hold, such
+// as its provider.
 impl UnwindSafe for StreamBuffer {}
 impl RefUnwindSafe for StreamBuffer {}
 

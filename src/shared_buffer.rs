@@ -3,6 +3,7 @@
 
 use crate::block::{Block, BytePointer, HEADER};
 use crate::storage::Owner;
+use crate::stream_buffer::SHARE_FLOOR;
 use crate::vector::Vector;
 use crate::{IoBuf, OwnedBuffer};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
@@ -128,22 +129,28 @@ impl SharedBuffer {
     }
 
     // Whether these bytes may be kept beyond the call that has them, sharing
-    // their storage: abundant storage by its size, when they keep at most
-    // about twice their length of it alive, bounded storage by its size too,
-    // while its provider has storage free, and scarce storage never. A
-    // block's capacity is rounded up to a multiple of its header's 8 bytes,
-    // so a piece of up to 7 bytes copied into a block of its own is not half
-    // of it; a piece that is all of its storage but that rounding counts as
+    // their storage: abundant storage by its size, when they are at least
+    // 512 bytes of storage of at most 64 KiB, or keep at most about twice
+    // their length of it alive, bounded storage by its size too, while its
+    // provider has storage free, and scarce storage never; a pool's slot by
+    // its slab for the first, and by itself for the second (see `KEPT_ANY`).
+    // A block's capacity is rounded up to a multiple of its header's 8
+    // bytes, so a piece of up to 7 bytes copied into a block of its own is
+    // not half of it; a piece that is all of its storage but that rounding counts as
     // all of it, so that it moves on without another copy.
     #[inline]
     pub(crate) fn keeps(&self) -> bool {
         match &*self.owner {
-            Owner::Block(block) => bounded(self.length, block.capacity()),
-            Owner::Pool(slot) => slot.keeps() && bounded(self.length, slot.capacity()),
-            Owner::Slot(slot) => slot.keeps() && bounded(self.length, slot.capacity()),
+            Owner::Block(block) => kept(self.length, block.capacity()),
+            Owner::Pool(slot) => {
+                slot.keeps()
+                    && ((self.length >= SHARE_FLOOR && slot.allocation() <= KEPT_ANY)
+                        || bounded(self.length, slot.capacity()))
+            }
+            Owner::Slot(slot) => slot.keeps() && kept(self.length, slot.capacity()),
             // A buffer's adopted storage, as a block; a vector given as
             // data is shared in pieces whatever their size.
-            Owner::Adopted(vector) => bounded(self.length, vector.vector().capacity()),
+            Owner::Adopted(vector) => kept(self.length, vector.vector().capacity()),
             _ => true,
         }
     }
@@ -254,12 +261,15 @@ impl SharedBuffer {
     }
 
     /// These bytes, to keep beyond the call that has them: shared without a
-    /// copy when that keeps little more storage alive than they are, and when
+    /// copy when that keeps a bounded amount of storage alive, and when
     /// keeping it starves nobody, and copied into a heap block of their own
     /// otherwise. Heap storage, vectors and other owners are shared when the
-    /// bytes are at least about half of their storage; a pool's slot when
-    /// they are, while the pool has a slot free; storage a ring or device
-    /// must have back soon is always copied.
+    /// bytes are at least 512 bytes of storage of at most 64 KiB, or at
+    /// least about half of their storage; a pool's slot, while the pool has a
+    /// slot free, when they are at least 512 bytes of a slot whose whole slab
+    /// is at most 64 KiB, since a piece keeps the slab alive once the pool is
+    /// gone, or at least about half of the slot, whatever the slab's size;
+    /// storage a ring or device must have back soon is always copied.
     #[inline]
     pub fn keep(self) -> Self {
         if self.keeps() {
@@ -337,6 +347,24 @@ fn vector_window(vector: &mut Vec<u8>, start: usize, length: usize) -> (NonNull<
     // taken without a reference to its bytes.
     let address = unsafe { NonNull::new_unchecked(vector.as_mut_ptr().add(offset)) };
     (address, offset, tailroom)
+}
+
+// Storage of at most this many bytes is kept by any piece of at least
+// `SHARE_FLOOR` bytes, whatever part of it the piece is, so that a kept piece
+// keeps alive at most the larger of this and about twice its length. Set by
+// measurement; see design/buffers.md. For a pool's slot the bound holds only
+// per slab: a piece is kept by this floor only when the slot's whole slab is
+// at most this, but a piece of at least about half of its slot is kept
+// whatever the slab's size, as 0.5.2 kept it, and keeps the whole slab alive
+// once the pool and its other holders are gone; allocating each slot on its
+// own would make the bound exact, and was not taken. A provider's other
+// slots are judged by their window, whatever allocation they lie in.
+const KEPT_ANY: usize = 64 << 10;
+
+// Whether a piece of `n` bytes may keep storage of `capacity` bytes alive.
+#[inline]
+fn kept(n: usize, capacity: usize) -> bool {
+    (n >= SHARE_FLOOR && capacity <= KEPT_ANY) || bounded(n, capacity)
 }
 
 // Whether a piece of `n` bytes keeps at most about twice its length of
