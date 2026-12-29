@@ -1,5 +1,12 @@
 # Releases
 
+## v0.5.2
+
+- Add `SlotPool::available_count`, the number of slots no buffer holds, so that a pool's owner can tell when every slot it handed out is back. ([#26](https://github.com/base-rs/base-buffer/pull/26))
+- Update base-project to 0.2.0 and bake-cargo to 0.16.0. ([#25](https://github.com/base-rs/base-buffer/pull/25))
+- Allocate a slot pool's slab uninitialized and zero each slot the first time it is handed out. ([#24](https://github.com/base-rs/base-buffer/pull/24))
+- Update base-project to 0.1.20, bake-test to 0.4.3 and bake to 0.30.1. ([#23](https://github.com/base-rs/base-buffer/pull/23))
+
 ## v0.5.1
 
 - Publish each release when its pull request merges, using Bake Cargo 0.15.0. ([#20](https://github.com/base-rs/base-buffer/pull/20))

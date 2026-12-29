@@ -45,6 +45,13 @@ The [design](design/buffers.md) records the requirements, decisions and safety r
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.5.2
+
+- Add `SlotPool::available_count`, the number of slots no buffer holds, so that a pool's owner can tell when every slot it handed out is back. ([#26](https://github.com/base-rs/base-buffer/pull/26))
+- Update base-project to 0.2.0 and bake-cargo to 0.16.0. ([#25](https://github.com/base-rs/base-buffer/pull/25))
+- Allocate a slot pool's slab uninitialized and zero each slot the first time it is handed out. ([#24](https://github.com/base-rs/base-buffer/pull/24))
+- Update base-project to 0.1.20, bake-test to 0.4.3 and bake to 0.30.1. ([#23](https://github.com/base-rs/base-buffer/pull/23))
+
 ### v0.5.1
 
 - Publish each release when its pull request merges, using Bake Cargo 0.15.0. ([#20](https://github.com/base-rs/base-buffer/pull/20))
@@ -67,10 +74,6 @@ See [releases.md](releases.md) for the full release history.
 
 - Release step 3's buffers: every storage kind behind one owner and counted inline, pools handing out OwnedBuffer, and a simpler interface, with the record of step 3's rounds on hana. ([#17](https://github.com/base-rs/base-buffer/pull/17))
 - Record step 3's targets as the user decided them, with the waker fix counted rather than timed and target 3's accepted miss. ([#16](https://github.com/base-rs/base-buffer/pull/16))
-
-### v0.4.1
-
-- Wake a pool's waiters after releasing their list, so that a waker may return a slot, or poll or drop an acquire, of the same pool within wake. ([#14](https://github.com/base-rs/base-buffer/pull/14))
 
 <!-- bake-readme:releases:end -->
 
