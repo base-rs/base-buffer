@@ -126,16 +126,17 @@ impl SlotPool {
             size: buffer_size,
             alignment,
         });
-        // Mint one ownership claim per physical slot. Checkout, sharing, and return transfer it without updating the slab reference count.
-        for _ in 0..buffer_count {
-            let _ = Arc::into_raw(Arc::clone(&slab));
-        }
-        Ok(Self(Arc::new(Pool {
+        let pool = Arc::new(Pool {
             slab,
             waiters: AtomicUsize::new(0),
             #[cfg(test)]
             spins: AtomicUsize::new(0),
-        })))
+        });
+        // Mint one ownership claim per physical slot. Checkout, sharing, and return transfer it without updating the slab reference count. Minted once the pool is allocated, so that a failure to allocate it leaks no slab.
+        for _ in 0..buffer_count {
+            let _ = Arc::into_raw(Arc::clone(&pool.slab));
+        }
+        Ok(Self(pool))
     }
 
     /// The number of slots, including those held.
@@ -459,6 +460,13 @@ impl PoolSlot {
     #[inline]
     pub(crate) fn capacity(&self) -> usize {
         self.slab().size
+    }
+
+    /// The bytes of the slab's allocation, which a holder of any of its
+    /// slots keeps alive once the pool and its other holders are gone.
+    #[inline]
+    pub(crate) fn allocation(&self) -> usize {
+        self.slab().bytes.len()
     }
 
     /// The slot's first byte, from which every access to it derives.

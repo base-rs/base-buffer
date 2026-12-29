@@ -29,7 +29,8 @@ use core::{
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Class {
     /// The heap, vectors and other owners of their own: kept data shares its
-    /// storage when it is at least about half of it.
+    /// storage when it is at least 512 bytes of storage of at most 64 KiB, or
+    /// at least about half of it.
     Abundant,
     /// A bounded pool's slots: kept data shares its slot while the pool has a
     /// slot free, and is copied when it has none, so that keeping data never
